@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
+import os
+import signal
+import subprocess
+import threading
+from pathlib import Path
 from typing import Any
 
 from .models import (
@@ -130,6 +136,78 @@ class TaskTreeEngine:
         return picked
 
     @staticmethod
+    def _opt_positive_int(name: str, val: int | None) -> int | None:
+        if val is None:
+            return None
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            raise ValueError(f"{name} must be a positive integer, got {val!r}")
+        return val
+
+    @staticmethod
+    def _is_pid_alive(pid: int) -> bool:
+        if isinstance(pid, bool) or pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _probe_heartbeat_file(
+        hb_path_str: str, now: dt.datetime, lease_min: float, handle_updated_at: str
+    ) -> tuple[bool, str, float | None, str | None]:
+        """Return (is_alive, reason, stale_minutes, heartbeat_status)."""
+        hb_path = Path(hb_path_str).expanduser()
+        if hb_path.is_file():
+            try:
+                st_mtime = dt.datetime.fromtimestamp(hb_path.stat().st_mtime, tz=dt.timezone.utc)
+                age_min = max(0.0, (now - st_mtime).total_seconds() / 60.0)
+            except OSError:
+                age_min = None
+            try:
+                raw = hb_path.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw.startswith("{"):
+                    data = json.loads(raw)
+                    if isinstance(data, dict):
+                        hb_st = str(data.get("status") or "").strip().lower()
+                        if hb_st in {"done", "failed", "cancelled"}:
+                            return (
+                                False,
+                                f"heartbeat file reports terminal status '{hb_st}'",
+                                round(age_min, 1) if age_min is not None else 0.0,
+                                hb_st,
+                            )
+            except (OSError, ValueError):
+                pass
+            if age_min is not None and lease_min > 0 and age_min > lease_min:
+                return (
+                    False,
+                    f"heartbeat file mtime stale for {age_min:.1f}m (>{lease_min:.0f}m)",
+                    round(age_min, 1),
+                    None,
+                )
+            return (True, "", None, None)
+        # Missing heartbeat file: tolerate brief startup window until lease expires
+        try:
+            ht = dt.datetime.fromisoformat(handle_updated_at.replace("Z", "+00:00"))
+            age_min = max(0.0, (now - ht).total_seconds() / 60.0)
+            if lease_min > 0 and age_min > lease_min:
+                return (
+                    False,
+                    f"heartbeat file missing and lease expired ({age_min:.1f}m > {lease_min:.0f}m)",
+                    round(age_min, 1),
+                    None,
+                )
+        except ValueError:
+            pass
+        return (True, "", None, None)
+
+    @staticmethod
     def _prune_focus_stack(doc: TreeDoc) -> list[str]:
         """Remove missing or terminal nodes from focus_stack and fix dangling active_node_id."""
         removed: list[str] = []
@@ -170,7 +248,13 @@ class TaskTreeEngine:
         claim_kind: str = "experiment",
         claim_label: str = "",
         claim_ref: str = "",
+        claim_pid: int | None = None,
+        claim_lease_minutes: int | None = None,
+        claim_heartbeat_file: str | None = None,
     ) -> TaskNode:
+        pid_val = self._opt_positive_int("claim_pid", claim_pid)
+        lease_val = self._opt_positive_int("claim_lease_minutes", claim_lease_minutes)
+        hb_val = claim_heartbeat_file.strip() if claim_heartbeat_file and claim_heartbeat_file.strip() else None
         with self.store.lock():
             doc = self.store.load()
             if priority not in VALID_PRIORITIES:
@@ -213,6 +297,9 @@ class TaskTreeEngine:
                         label=claim_label.strip() or title.strip(),
                         status="running",
                         ref=claim_ref.strip(),
+                        pid=pid_val,
+                        lease_minutes=lease_val,
+                        heartbeat_file=hb_val,
                     )
                 )
             node = TaskNode(
@@ -482,12 +569,19 @@ class TaskTreeEngine:
         kind: str,
         label: str,
         ref: str = "",
+        *,
+        pid: int | None = None,
+        lease_minutes: int | None = None,
+        heartbeat_file: str | None = None,
     ) -> TaskNode:
         """Atomically mark a node in_progress and attach/refresh a running async handle."""
         hid = handle_id.strip()
         hkind = kind.strip() or "job"
         hlabel = label.strip()
         href = ref.strip()
+        pid_val = self._opt_positive_int("pid", pid)
+        lease_val = self._opt_positive_int("lease_minutes", lease_minutes)
+        hb_val = heartbeat_file.strip() if heartbeat_file and heartbeat_file.strip() else None
         if not hid:
             raise ValueError("handle_id must be non-empty")
         if not hlabel:
@@ -504,34 +598,180 @@ class TaskTreeEngine:
             for h in node.async_handles:
                 if h.handle_id == hid:
                     h.kind, h.label, h.status, h.ref, h.updated_at = hkind, hlabel, "running", href, now
+                    h.pid, h.lease_minutes, h.heartbeat_file = pid_val, lease_val, hb_val
                     break
             else:
                 node.async_handles.append(
-                    AsyncHandle(handle_id=hid, kind=hkind, label=hlabel, status="running", ref=href, updated_at=now)
+                    AsyncHandle(
+                        handle_id=hid,
+                        kind=hkind,
+                        label=hlabel,
+                        status="running",
+                        ref=href,
+                        updated_at=now,
+                        pid=pid_val,
+                        lease_minutes=lease_val,
+                        heartbeat_file=hb_val,
+                    )
                 )
-            self.store.save(
-                doc,
-                event={"type": "claim", "node_id": node_id, "handle_id": hid, "kind": hkind, "status": "running"},
-            )
+            evt: dict[str, Any] = {"type": "claim", "node_id": node_id, "handle_id": hid, "kind": hkind, "status": "running"}
+            if pid_val is not None:
+                evt["pid"] = pid_val
+            self.store.save(doc, event=evt)
             return node
 
     def upsert_handle(
-        self, node_id: str, handle_id: str, kind: str, label: str, *, status: str = "running", ref: str = ""
+        self,
+        node_id: str,
+        handle_id: str,
+        kind: str,
+        label: str,
+        *,
+        status: str = "running",
+        ref: str = "",
+        pid: int | None = None,
+        lease_minutes: int | None = None,
+        heartbeat_file: str | None = None,
     ) -> AsyncHandle:
+        pid_val = self._opt_positive_int("pid", pid)
+        lease_val = self._opt_positive_int("lease_minutes", lease_minutes)
+        hb_set = heartbeat_file is not None
+        hb_val = heartbeat_file.strip() or None if heartbeat_file is not None else None
         with self.store.lock():
             doc = self.store.load()
             node = self._require(doc, node_id)
+            now = utc_now()
             for h in node.async_handles:
                 if h.handle_id == handle_id:
-                    h.kind, h.label, h.status, h.ref, h.updated_at = kind, label, status, ref, utc_now()
-                    node.updated_at = utc_now()
+                    h.kind, h.label, h.status, h.ref, h.updated_at = kind, label, status, ref, now
+                    if pid_val is not None:
+                        h.pid = pid_val
+                    if lease_val is not None:
+                        h.lease_minutes = lease_val
+                    if hb_set:
+                        h.heartbeat_file = hb_val
+                    node.updated_at = now
                     self.store.save(doc, event={"type": "handle_update", "node_id": node_id, "handle_id": handle_id, "status": status})
                     return h
-            h = AsyncHandle(handle_id=handle_id, kind=kind, label=label, status=status, ref=ref)
+            h = AsyncHandle(
+                handle_id=handle_id,
+                kind=kind,
+                label=label,
+                status=status,
+                ref=ref,
+                updated_at=now,
+                pid=pid_val,
+                lease_minutes=lease_val,
+                heartbeat_file=hb_val,
+            )
             node.async_handles.append(h)
-            node.updated_at = utc_now()
+            node.updated_at = now
             self.store.save(doc, event={"type": "handle_add", "node_id": node_id, "handle_id": handle_id, "status": status})
             return h
+
+    def run_managed_command(
+        self,
+        node_id: str,
+        handle_id: str,
+        command: list[str],
+        *,
+        kind: str = "experiment",
+        label: str = "",
+        ref: str = "",
+        lease_minutes: int | None = None,
+        heartbeat_file: str | None = None,
+    ) -> int:
+        """Spawn a child process, atomically bind its OS PID to a handle, and finalize in finally."""
+        cmd = [str(x) for x in command]
+        if not cmd:
+            raise ValueError("command must be non-empty")
+        hid = handle_id.strip()
+        if not hid:
+            raise ValueError("handle_id must be non-empty")
+        hkind = kind.strip() or "experiment"
+        hlabel = label.strip() or " ".join(cmd)[:80]
+        href = ref.strip()
+        lease_val = self._opt_positive_int("lease_minutes", lease_minutes)
+        hb_val = heartbeat_file.strip() if heartbeat_file and heartbeat_file.strip() else None
+
+        doc = self.store.load()
+        node = self._require(doc, node_id)
+        if node.status in TERMINAL_STATUSES:
+            raise ValueError(f"Cannot run managed command on terminal node {node_id} ({node.status})")
+
+        try:
+            proc = subprocess.Popen(cmd)
+        except OSError as exc:
+            err_ref = f"{href} (spawn_error: {exc})" if href else f"spawn_error: {exc}"
+            self.upsert_handle(
+                node_id, hid, hkind, hlabel, status="failed", ref=err_ref,
+                lease_minutes=lease_val, heartbeat_file=hb_val,
+            )
+            return 127
+
+        self.claim_node(
+            node_id, hid, hkind, hlabel, ref=href,
+            pid=proc.pid, lease_minutes=lease_val, heartbeat_file=hb_val,
+        )
+
+        received_sig: list[int] = []
+        is_main = threading.current_thread() is threading.main_thread()
+        prev_handlers: dict[int, Any] = {}
+
+        def _forward_signal(signum: int, _frame: Any) -> None:
+            received_sig.append(signum)
+            if proc.poll() is None:
+                try:
+                    proc.send_signal(signum)
+                except ProcessLookupError:
+                    pass
+
+        if is_main:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _forward_signal)
+
+        try:
+            while True:
+                try:
+                    proc.wait()
+                    break
+                except KeyboardInterrupt:
+                    received_sig.append(signal.SIGINT)
+                    if proc.poll() is None:
+                        try:
+                            proc.send_signal(signal.SIGINT)
+                        except ProcessLookupError:
+                            pass
+        finally:
+            if is_main:
+                for sig, prev in prev_handlers.items():
+                    signal.signal(sig, prev)
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+            raw_rc = proc.returncode
+            if raw_rc is None:
+                exit_code = 128 + received_sig[-1] if received_sig else 1
+            elif raw_rc < 0:
+                exit_code = 128 + abs(raw_rc)
+            else:
+                exit_code = int(raw_rc)
+            final_status = "done" if exit_code == 0 else "failed"
+            tag = f"exit={exit_code}" if not received_sig else f"exit={exit_code},sig={received_sig[-1]}"
+            final_ref = f"{href} ({tag})" if href else tag
+            self.upsert_handle(
+                node_id, hid, hkind, hlabel, status=final_status, ref=final_ref,
+                pid=proc.pid, lease_minutes=lease_val, heartbeat_file=hb_val,
+            )
+        return exit_code
 
     # --- Human Inbox (asynchronous human -> agent steering) ----------------
 
@@ -569,8 +809,15 @@ class TaskTreeEngine:
 
     # --- Structural Health Audit & Safe Repair (`tt doctor`) ---------------
 
-    def audit_health(self, *, max_handle_age_hours: float = 6.0, orphan_minutes: float = 30.0) -> dict[str, Any]:
-        """Mechanically inspect tree consistency, focus stack hygiene, handles & inbox."""
+    def audit_health(
+        self,
+        *,
+        max_handle_age_hours: float | None = None,
+        orphan_minutes: float = 30.0,
+        default_lease_minutes: float = 45.0,
+        check_pids: bool = True,
+    ) -> dict[str, Any]:
+        """Mechanically inspect tree consistency, focus stack hygiene, OS/lease handle liveness & inbox."""
         doc = self.store.load()
         now = dt.datetime.now(dt.timezone.utc)
         issues: list[dict[str, Any]] = []
@@ -602,28 +849,75 @@ class TaskTreeEngine:
                 add_issue("warning", "STACK_SUSPENDED_STILL_IN_PROGRESS", n.id, f"Non-active focus_stack frame {n.id} is still marked 'in_progress'.")
 
         parent_ids = {n.parent_id for n in doc.nodes.values() if n.parent_id}
+        fallback_lease = float(max_handle_age_hours) * 60.0 if max_handle_age_hours is not None else float(default_lease_minutes)
         for n in sorted(doc.nodes.values(), key=lambda x: x.id):
             if n.parent_id and n.parent_id not in doc.nodes:
                 add_issue("error", "DANGLING_PARENT", n.id, f"Node {n.id} references missing parent {n.parent_id}.")
             for dep in n.depends_on:
                 if dep not in doc.nodes:
                     add_issue("error", "DANGLING_DEPENDENCY", n.id, f"Node {n.id} depends on missing node {dep}.")
+            live_running_handles = 0
             for h in n.async_handles:
                 if h.status not in ("running", "waiting"):
                     continue
                 if n.status in TERMINAL_STATUSES:
                     add_issue("warning", "RUNNING_HANDLE_ON_TERMINAL_NODE", n.id, f"Terminal node {n.id} ({n.status}) still holds active handle '{h.handle_id}' ({h.kind}).")
-                elif h.kind != "cron" and max_handle_age_hours > 0:
+                    continue
+                if h.status != "running":
+                    continue
+                lease_min = float(h.lease_minutes) if (h.lease_minutes is not None and h.lease_minutes > 0) else fallback_lease
+                is_live = True
+                if check_pids and h.pid is not None:
+                    if not self._is_pid_alive(h.pid):
+                        add_issue(
+                            "warning",
+                            "DEAD_PID_HANDLE",
+                            n.id,
+                            f"Handle '{h.handle_id}' on {n.id} has dead local pid={h.pid} (os.kill failed); run `tt doctor --fix` to reap.",
+                            handle_id=h.handle_id,
+                            pid=h.pid,
+                        )
+                        is_live = False
+                if is_live and h.heartbeat_file:
+                    hb_alive, hb_reason, hb_stale, hb_status = self._probe_heartbeat_file(
+                        h.heartbeat_file, now, lease_min, h.updated_at
+                    )
+                    if not hb_alive:
+                        extra: dict[str, Any] = {"handle_id": h.handle_id, "heartbeat_file": h.heartbeat_file}
+                        if hb_stale is not None:
+                            extra["stale_minutes"] = hb_stale
+                        if hb_status is not None:
+                            extra["heartbeat_status"] = hb_status
+                        add_issue(
+                            "warning",
+                            "STALE_HANDLE",
+                            n.id,
+                            f"Handle '{h.handle_id}' on {n.id} failed heartbeat probe ({hb_reason}).",
+                            **extra,
+                        )
+                        is_live = False
+                elif is_live and (h.pid is None or not check_pids) and h.kind != "cron" and lease_min > 0:
                     try:
                         ht = dt.datetime.fromisoformat(h.updated_at.replace("Z", "+00:00"))
-                        age_h = (now - ht).total_seconds() / 3600.0
-                        if age_h > max_handle_age_hours:
-                            add_issue("warning", "STALE_RUNNING_HANDLE", n.id, f"Handle '{h.handle_id}' on {n.id} has not updated for {age_h:.1f}h (>{max_handle_age_hours:.1f}h).")
+                        age_min = max(0.0, (now - ht).total_seconds() / 60.0)
+                        if age_min > lease_min:
+                            add_issue(
+                                "warning",
+                                "STALE_HANDLE",
+                                n.id,
+                                f"Handle '{h.handle_id}' on {n.id} exceeded lease ({age_min:.1f}m > {lease_min:.0f}m) without PID/heartbeat.",
+                                handle_id=h.handle_id,
+                                stale_minutes=round(age_min, 1),
+                                lease_minutes=lease_min,
+                            )
+                            is_live = False
                     except ValueError:
                         pass
+                if is_live:
+                    live_running_handles += 1
             if n.status == "in_progress" and n.id not in parent_ids:
-                if not any(h.status == "running" for h in n.async_handles):
-                    age_min: float | None = None
+                if live_running_handles == 0:
+                    age_min = None
                     try:
                         ut = dt.datetime.fromisoformat(n.updated_at.replace("Z", "+00:00"))
                         age_min = max(0.0, (now - ut).total_seconds() / 60.0)
@@ -634,7 +928,7 @@ class TaskTreeEngine:
                             "warning",
                             "ORPHAN_ACTIVE_TASK",
                             n.id,
-                            f"[STALE {age_min:.0f}m] Leaf node {n.id} is in_progress without any running handle; run `tt claim` or pause/done.",
+                            f"[STALE {age_min:.0f}m] Leaf node {n.id} is in_progress without any live running handle; run `tt claim` or pause/done.",
                             stale_minutes=round(age_min, 1),
                         )
                     else:
@@ -643,7 +937,7 @@ class TaskTreeEngine:
                             "warning",
                             "ORPHAN_ACTIVE_TASK",
                             n.id,
-                            f"Leaf node {n.id} is in_progress without any running handle{age_s}; run `tt claim` or pause/done.",
+                            f"Leaf node {n.id} is in_progress without any live running handle{age_s}; run `tt claim` or pause/done.",
                         )
 
         for note in doc.human_inbox:
@@ -654,8 +948,8 @@ class TaskTreeEngine:
         warn_cnt = sum(1 for x in issues if x["severity"] != "error")
         return {"ok": err_cnt == 0, "error_count": err_cnt, "warning_count": warn_cnt, "issues": issues}
 
-    def repair_health(self, *, drop_empty_acked_notes: bool = True) -> dict[str, Any]:
-        """Auto-repair safe structural invariants (prunes terminal stack frames & blank acked notes)."""
+    def repair_health(self, *, drop_empty_acked_notes: bool = True, reap_dead_pids: bool = True) -> dict[str, Any]:
+        """Auto-repair safe invariants (prune terminal stack frames, blank acked notes & dead-PID handles)."""
         with self.store.lock():
             doc = self.store.load()
             pruned_frames = self._prune_focus_stack(doc)
@@ -668,9 +962,33 @@ class TaskTreeEngine:
                     else:
                         kept_notes.append(note)
                 doc.human_inbox = kept_notes
-            if pruned_frames or dropped_notes:
-                self.store.save(doc, event={"type": "doctor_repair", "pruned_frames": pruned_frames, "dropped_notes": dropped_notes})
-            return {"pruned_frames": pruned_frames, "dropped_notes": dropped_notes}
+            reaped_handles: list[dict[str, Any]] = []
+            if reap_dead_pids:
+                now = utc_now()
+                reap_note = "auto-reaped: local pid exited"
+                for n in sorted(doc.nodes.values(), key=lambda x: x.id):
+                    node_touched = False
+                    for h in n.async_handles:
+                        if h.status == "running" and h.pid is not None and not self._is_pid_alive(h.pid):
+                            h.status = "failed"
+                            if reap_note not in h.ref:
+                                h.ref = f"{h.ref} ({reap_note})" if h.ref else reap_note
+                            h.updated_at = now
+                            node_touched = True
+                            reaped_handles.append({"node_id": n.id, "handle_id": h.handle_id, "pid": h.pid})
+                    if node_touched:
+                        n.updated_at = now
+            if pruned_frames or dropped_notes or reaped_handles:
+                self.store.save(
+                    doc,
+                    event={
+                        "type": "doctor_repair",
+                        "pruned_frames": pruned_frames,
+                        "dropped_notes": dropped_notes,
+                        "reaped_handles": reaped_handles,
+                    },
+                )
+            return {"pruned_frames": pruned_frames, "dropped_notes": dropped_notes, "reaped_handles": reaped_handles}
 
     # --- Compaction-Proof Resume Packet & Views ----------------------------
 
@@ -696,7 +1014,19 @@ class TaskTreeEngine:
                 "reason": frame.reason,
             })
         handles = [
-            {"node_id": n.id, "node_title": n.title, "handle_id": h.handle_id, "kind": h.kind, "label": h.label, "status": h.status, "ref": h.ref}
+            {
+                "node_id": n.id,
+                "node_title": n.title,
+                "handle_id": h.handle_id,
+                "kind": h.kind,
+                "label": h.label,
+                "status": h.status,
+                "ref": h.ref,
+                "pid": h.pid,
+                "lease_minutes": h.lease_minutes,
+                "heartbeat_file": h.heartbeat_file,
+                "updated_at": h.updated_at,
+            }
             for n in doc.nodes.values()
             for h in n.async_handles
             if h.status in ("running", "waiting")
@@ -750,7 +1080,15 @@ class TaskTreeEngine:
         if p["running_handles"]:
             lines.append("\n## Running Async Handles")
             for h in p["running_handles"]:
-                lines.append(f"- `{h['handle_id']}` [{h['kind']}:{h['status']}] on `{h['node_id']}` — {h['label']} ({h['ref']})")
+                meta_parts: list[str] = []
+                if h.get("pid") is not None:
+                    meta_parts.append(f"pid={h['pid']}")
+                if h.get("lease_minutes") is not None:
+                    meta_parts.append(f"lease={h['lease_minutes']}m")
+                if h.get("heartbeat_file"):
+                    meta_parts.append("hb")
+                meta_s = f" [{' '.join(meta_parts)}]" if meta_parts else ""
+                lines.append(f"- `{h['handle_id']}` [{h['kind']}:{h['status']}]{meta_s} on `{h['node_id']}` — {h['label']} ({h['ref']})")
         if p["ready_queue"]:
             lines.append("\n## Ready Independent Leaf Tasks")
             for r in p["ready_queue"][:5]:

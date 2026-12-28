@@ -106,7 +106,14 @@
           ? `<span class="prog-mini"><span class="prog-track"><span class="prog-fill" style="width:${rp.pct}%"></span></span>${rp.done}/${rp.total}</span>`
           : '';
         const handles = (n.async_handles || []).filter(h => h.status === 'running' || h.status === 'waiting')
-          .map(h => `<span class="handle-chip">${esc(h.kind)}:${esc(h.label)}</span>`).join('');
+          .map(h => {
+            const tags = [];
+            if (h.pid != null) tags.push(`PID ${h.pid}`);
+            if (h.lease_minutes != null) tags.push(`TTL ${h.lease_minutes}m`);
+            if (h.heartbeat_file) tags.push('HB');
+            const badge = tags.length ? ` [${tags.join('·')}]` : '';
+            return `<span class="handle-chip">${esc(h.kind)}:${esc(h.label)}${esc(badge)}</span>`;
+          }).join('');
         return `<li class="tree-item"><div class="${cls.join(' ')}" data-select="${esc(n.id)}">` +
           `${twisty}<span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span>` +
           `<span class="node-id">${esc(n.id)}</span>` +
@@ -140,11 +147,16 @@
 
     const handles = resume.running_handles || [];
     document.getElementById('handles-cnt').textContent = String(handles.length);
-    document.getElementById('handles-list').innerHTML = handles.length ? handles.map(h =>
-      `<div class="handle-item" data-select="${esc(h.node_id)}" style="cursor:pointer">` +
-      `<div><span class="handle-chip">${esc(h.kind)} · ${esc(h.status)}</span> <strong>${esc(h.label)}</strong></div>` +
-      `<div class="stack-meta">归属节点: ${esc(h.node_id)} (${esc(h.node_title)}) ${h.ref ? '· ' + esc(h.ref) : ''}</div></div>`
-    ).join('') : '<div class="empty-hint">暂无运行中的外部异步句柄</div>';
+    document.getElementById('handles-list').innerHTML = handles.length ? handles.map(h => {
+      const badges = [];
+      if (h.pid != null) badges.push(`<span class="owner-tag">PID ${esc(h.pid)}</span>`);
+      if (h.lease_minutes != null) badges.push(`<span class="owner-tag">TTL ${esc(h.lease_minutes)}m</span>`);
+      if (h.heartbeat_file) badges.push(`<span class="owner-tag" title="${esc(h.heartbeat_file)}">HB</span>`);
+      const badgeHtml = badges.length ? ' ' + badges.join(' ') : '';
+      return `<div class="handle-item" data-select="${esc(h.node_id)}" style="cursor:pointer">` +
+        `<div><span class="handle-chip">${esc(h.kind)} · ${esc(h.status)}</span>${badgeHtml} <strong>${esc(h.label)}</strong></div>` +
+        `<div class="stack-meta">归属节点: ${esc(h.node_id)} (${esc(h.node_title)}) ${h.ref ? '· ' + esc(h.ref) : ''}</div></div>`;
+    }).join('') : '<div class="empty-hint">暂无运行中的外部异步句柄</div>';
 
     const extWrap = document.getElementById('ext-panels');
     if (extWrap) {

@@ -5,8 +5,12 @@ from __future__ import annotations
 import io
 import json
 import os
+import signal
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -14,7 +18,8 @@ from unittest.mock import patch
 
 from task_tree.cli import main as cli_main
 from task_tree.engine import TaskTreeEngine
-from task_tree.models import HumanNote
+from task_tree.mcp_server import handle_rpc
+from task_tree.models import AsyncHandle, HumanNote
 from task_tree.store import TreeStore
 
 
@@ -204,6 +209,157 @@ class TestHygieneAndLocking(unittest.TestCase):
         self.assertNotIn("stale_minutes", orphans[fresh_orphan.id])
         self.assertIn(stale_orphan.id, orphans)
         self.assertGreater(orphans[stale_orphan.id]["stale_minutes"], 30.0)
+
+    def test_tt_run_managed_command_success_failure_and_sigterm(self) -> None:
+        node = self.eng.add_node("Managed Run Leaf", priority="P0")
+        rc_ok = cli_main([
+            "--root", str(self.root), "run", node.id,
+            "--handle-id", "run-ok", "--kind", "experiment", "--label", "Exit Zero",
+            "--lease-minutes", "20", "--", sys.executable, "-c", "print('ok')",
+        ])
+        self.assertEqual(rc_ok, 0)
+        h_ok = [h for h in self.store.load().nodes[node.id].async_handles if h.handle_id == "run-ok"][0]
+        self.assertEqual(h_ok.status, "done")
+        self.assertIsNotNone(h_ok.pid)
+        self.assertGreater(h_ok.pid, 0)
+        self.assertEqual(h_ok.lease_minutes, 20)
+        self.assertIn("exit=0", h_ok.ref)
+        # Roundtrip AsyncHandle to_dict/from_dict
+        rt = AsyncHandle.from_dict(h_ok.to_dict())
+        self.assertEqual((rt.pid, rt.lease_minutes, rt.heartbeat_file), (h_ok.pid, 20, None))
+
+        rc_fail = cli_main([
+            "--root", str(self.root), "run", node.id,
+            "--handle-id", "run-fail", "--", sys.executable, "-c", "import sys; sys.exit(3)",
+        ])
+        self.assertEqual(rc_fail, 3)
+        h_fail = [h for h in self.store.load().nodes[node.id].async_handles if h.handle_id == "run-fail"][0]
+        self.assertEqual(h_fail.status, "failed")
+        self.assertIn("exit=3", h_fail.ref)
+
+        # SIGTERM to `tt run` wrapper must still finalize handle to failed via finally:
+        repo_root = Path(__file__).resolve().parents[1]
+        env = dict(os.environ, PYTHONPATH=str(repo_root))
+        wrapper = subprocess.Popen(
+            [
+                sys.executable, "-m", "task_tree", "--root", str(self.root),
+                "run", node.id, "--handle-id", "run-sigterm", "--label", "Sleep Job",
+                "--", sys.executable, "-c", "import time; time.sleep(30)",
+            ],
+            env=env,
+        )
+        try:
+            deadline = time.time() + 10.0
+            seen_running = False
+            while time.time() < deadline:
+                handles = {h.handle_id: h for h in self.store.load().nodes[node.id].async_handles}
+                if "run-sigterm" in handles and handles["run-sigterm"].status == "running" and handles["run-sigterm"].pid:
+                    seen_running = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(seen_running, "tt run did not register running PID in time")
+            wrapper.send_signal(signal.SIGTERM)
+            rc_sig = wrapper.wait(timeout=10)
+            self.assertNotEqual(rc_sig, 0)
+        finally:
+            if wrapper.poll() is None:
+                wrapper.kill()
+                wrapper.wait(timeout=5)
+        h_sig = [h for h in self.store.load().nodes[node.id].async_handles if h.handle_id == "run-sigterm"][0]
+        self.assertEqual(h_sig.status, "failed")
+        self.assertIsNotNone(h_sig.pid)
+
+    def test_dead_pid_handle_reap_and_orphan_cascade(self) -> None:
+        # Spawn and reap a real short-lived subprocess so its PID is genuinely dead
+        short = subprocess.Popen([sys.executable, "-c", "pass"])
+        short.wait(timeout=5)
+        dead_pid = short.pid
+
+        dead_leaf = self.eng.add_node("Dead PID Leaf", priority="P0")
+        live_leaf = self.eng.add_node("Live PID Leaf", priority="P0")
+        self.eng.claim_node(dead_leaf.id, "h-dead", "experiment", "Crashed worker", ref="host-a", pid=dead_pid)
+        self.eng.claim_node(live_leaf.id, "h-live", "experiment", "Current test proc", pid=os.getpid())
+        # Backdate live_leaf handle updated_at to prove live OS PID is never flagged stale
+        doc = self.store.load()
+        doc.nodes[live_leaf.id].async_handles[0].updated_at = "2020-01-01T00:00:00Z"
+        self.store.save(doc)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["--root", str(self.root), "doctor", "--json"])
+        self.assertEqual(rc, 0)
+        rep = json.loads(buf.getvalue())
+        dead_issues = [it for it in rep["issues"] if it["code"] == "DEAD_PID_HANDLE"]
+        orphan_ids = {it["node_id"] for it in rep["issues"] if it["code"] == "ORPHAN_ACTIVE_TASK"}
+        self.assertEqual(len(dead_issues), 1)
+        self.assertEqual(dead_issues[0]["node_id"], dead_leaf.id)
+        self.assertEqual(dead_issues[0]["pid"], dead_pid)
+        # Dead PID handle must NOT mask ORPHAN_ACTIVE_TASK!
+        self.assertIn(dead_leaf.id, orphan_ids)
+        # Live PID handle keeps live_leaf completely healthy
+        self.assertNotIn(live_leaf.id, {it["node_id"] for it in rep["issues"]})
+
+        # `tt doctor --fix` auto-reaps dead PID to failed + cascades ORPHAN_ACTIVE_TASK
+        buf_fix = io.StringIO()
+        with redirect_stdout(buf_fix):
+            rc_fix = cli_main(["--root", str(self.root), "doctor", "--fix", "--json"])
+        self.assertEqual(rc_fix, 0)
+        rep_fix = json.loads(buf_fix.getvalue())
+        self.assertEqual(len(rep_fix["repaired"]["reaped_handles"]), 1)
+        self.assertEqual(rep_fix["repaired"]["reaped_handles"][0]["pid"], dead_pid)
+        h_after = self.store.load().nodes[dead_leaf.id].async_handles[0]
+        self.assertEqual(h_after.status, "failed")
+        self.assertIn("auto-reaped: local pid exited", h_after.ref)
+        self.assertEqual([it for it in rep_fix["issues"] if it["code"] == "DEAD_PID_HANDLE"], [])
+        self.assertIn(dead_leaf.id, {it["node_id"] for it in rep_fix["issues"] if it["code"] == "ORPHAN_ACTIVE_TASK"})
+
+    def test_stale_handle_lease_ttl_heartbeat_file_and_mcp(self) -> None:
+        hb_live = self.root / "hb_live.json"
+        hb_live.write_text(json.dumps({"status": "running", "step": 10}), encoding="utf-8")
+        hb_done = self.root / "hb_done.json"
+        hb_done.write_text(json.dumps({"status": "done", "rc": 0}), encoding="utf-8")
+        hb_old = self.root / "hb_old.json"
+        hb_old.write_text(json.dumps({"status": "running"}), encoding="utf-8")
+        old_ts = time.time() - 3600 * 3
+        os.utime(hb_old, (old_ts, old_ts))
+
+        n_lease = self.eng.add_node("Lease Expired", claim_handle_id="h-lease", claim_label="Remote", claim_lease_minutes=15)
+        n_cron = self.eng.add_node("Cron Job", claim_handle_id="h-cron", claim_kind="cron", claim_label="Periodic")
+        n_hb_ok = self.eng.add_node("HB Fresh", claim_handle_id="h-hb-ok", claim_label="Fresh HB", claim_heartbeat_file=str(hb_live))
+        n_hb_done = self.eng.add_node("HB Done", claim_handle_id="h-hb-done", claim_label="Ended HB", claim_heartbeat_file=str(hb_done))
+        n_hb_old = self.eng.add_node("HB Old", claim_handle_id="h-hb-old", claim_label="Stale HB", claim_lease_minutes=20, claim_heartbeat_file=str(hb_old))
+
+        doc = self.store.load()
+        for nid in (n_lease.id, n_cron.id, n_hb_ok.id):
+            doc.nodes[nid].async_handles[0].updated_at = "2020-01-01T00:00:00Z"
+        self.store.save(doc)
+
+        rep = self.eng.audit_health(default_lease_minutes=45.0)
+        stale_by_node = {it["node_id"]: it for it in rep["issues"] if it["code"] == "STALE_HANDLE"}
+        orphan_ids = {it["node_id"] for it in rep["issues"] if it["code"] == "ORPHAN_ACTIVE_TASK"}
+        # Lease expired, heartbeat terminal JSON, and heartbeat stale mtime all caught + cascade orphan
+        for nid in (n_lease.id, n_hb_done.id, n_hb_old.id):
+            self.assertIn(nid, stale_by_node)
+            self.assertIn("stale_minutes", stale_by_node[nid])
+            self.assertIn(nid, orphan_ids)
+        self.assertEqual(stale_by_node[n_hb_done.id]["heartbeat_status"], "done")
+        # Cron and fresh-mtime heartbeat stay alive
+        self.assertNotIn(n_cron.id, stale_by_node)
+        self.assertNotIn(n_cron.id, orphan_ids)
+        self.assertNotIn(n_hb_ok.id, stale_by_node)
+        self.assertNotIn(n_hb_ok.id, orphan_ids)
+
+        # MCP tt_claim / tt_handle / tt_doctor pass-through
+        r_claim = handle_rpc(self.store, {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "tt_claim", "arguments": {
+                "node_id": n_lease.id, "handle_id": "h-lease", "label": "Refreshed",
+                "pid": os.getpid(), "lease_minutes": 30, "heartbeat_file": str(hb_live),
+            }},
+        })
+        self.assertIn("CLAIMED:", r_claim["result"]["content"][0]["text"])
+        h_ref = self.store.load().nodes[n_lease.id].async_handles[0]
+        self.assertEqual((h_ref.pid, h_ref.lease_minutes, h_ref.heartbeat_file), (os.getpid(), 30, str(hb_live)))
 
 
 if __name__ == "__main__":

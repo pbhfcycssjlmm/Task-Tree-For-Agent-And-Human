@@ -79,9 +79,31 @@ class AsyncHandle:
     status: str = "running"  # running | waiting | done | failed
     ref: str = ""
     updated_at: str = field(default_factory=utc_now)
+    pid: int | None = None
+    lease_minutes: int | None = None
+    heartbeat_file: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @staticmethod
+    def _opt_int(val: Any) -> int | None:
+        if val is None or isinstance(val, bool):
+            return None
+        if isinstance(val, int):
+            return val
+        s = str(val).strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "AsyncHandle":
+        hb = d.get("heartbeat_file")
+        hb_str = str(hb).strip() if hb is not None else ""
         return cls(
             handle_id=str(d["handle_id"]),
             kind=str(d.get("kind", "job")),
@@ -89,6 +111,9 @@ class AsyncHandle:
             status=str(d.get("status", "running")),
             ref=str(d.get("ref", "")),
             updated_at=str(d.get("updated_at") or utc_now()),
+            pid=cls._opt_int(d.get("pid")),
+            lease_minutes=cls._opt_int(d.get("lease_minutes")),
+            heartbeat_file=hb_str or None,
         )
 
 

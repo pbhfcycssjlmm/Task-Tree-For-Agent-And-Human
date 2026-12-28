@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from .beads_adapter import export_beads_jsonl, import_beads_jsonl
@@ -40,6 +41,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--claim-kind", default=None, help="Handle kind used with --claim-handle-id (default: experiment)")
     p.add_argument("--claim-label", default="", help="Handle label used with --claim-handle-id (default: node title)")
     p.add_argument("--claim-ref", default="", help="Optional handle ref used with --claim-handle-id")
+    p.add_argument("--claim-pid", type=int, default=None, help="Optional OS PID bound to the claimed handle")
+    p.add_argument("--claim-lease-minutes", type=int, default=None, help="Optional lease TTL in minutes for the claimed handle")
+    p.add_argument("--claim-heartbeat-file", default=None, help="Optional heartbeat file path for the claimed handle")
 
     p = sub.add_parser("claim", help="Atomically mark a node in_progress and attach/update a running handle")
     p.add_argument("node_id")
@@ -47,6 +51,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kind", default="experiment")
     p.add_argument("--label", required=True)
     p.add_argument("--ref", default="")
+    p.add_argument("--pid", type=int, default=None, help="Local OS PID for kernel-level liveness probing")
+    p.add_argument("--lease-minutes", type=int, default=None, help="Lease TTL in minutes before handle is flagged stale")
+    p.add_argument("--heartbeat-file", default=None, help="Heartbeat file path (JSON status or mtime) for liveness probing")
+
+    p = sub.add_parser("run", help="Run a command under automatic OS-PID handle tracking (done/failed in finally)")
+    p.add_argument("node_id")
+    p.add_argument("--handle-id", required=True)
+    p.add_argument("--kind", default="experiment")
+    p.add_argument("--label", default="")
+    p.add_argument("--ref", default="")
+    p.add_argument("--lease-minutes", type=int, default=None)
+    p.add_argument("--heartbeat-file", default=None)
+    p.add_argument("command", nargs="*", help="Command to execute (separate command flags with `--`)")
 
     p = sub.add_parser("check", help="Update a structured checklist item on a node")
     p.add_argument("node_id")
@@ -94,6 +111,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--label", required=True)
     p.add_argument("--status", default="running")
     p.add_argument("--ref", default="")
+    p.add_argument("--pid", type=int, default=None, help="Local OS PID for kernel-level liveness probing")
+    p.add_argument("--lease-minutes", type=int, default=None, help="Lease TTL in minutes before handle is flagged stale")
+    p.add_argument("--heartbeat-file", default=None, help="Heartbeat file path (JSON status or mtime) for liveness probing")
 
     p = sub.add_parser("ext", help="Set/delete a namespaced extension payload rendered in the Live UI")
     p.add_argument("key", help="Extension namespace key")
@@ -107,9 +127,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ack", default="")
     p.add_argument("--unread", action="store_true", help="When listing, show only unread notes")
 
-    p = sub.add_parser("doctor", help="Audit Task-Tree structural health (stale stack, zombie handles, orphan active leaves, empty notes)")
-    p.add_argument("--fix", action="store_true", help="Auto-repair safe structural issues (prune terminal stack frames & empty acked notes)")
-    p.add_argument("--max-handle-age-hours", type=float, default=6.0)
+    p = sub.add_parser("doctor", help="Audit Task-Tree structural & OS/lease liveness health")
+    p.add_argument("--fix", action="store_true", help="Auto-repair safe issues (prune terminal stack frames, empty acked notes & reap dead PIDs)")
+    p.add_argument("--max-handle-age-hours", type=float, default=None, help="Legacy fallback handle age limit in hours (overrides --default-lease-minutes if set)")
+    p.add_argument("--default-lease-minutes", type=float, default=45.0, help="Default lease TTL in minutes for handles without PID/heartbeat (default: 45)")
+    p.add_argument("--no-check-pids", action="store_true", help="Skip OS os.kill(pid, 0) liveness probing")
     p.add_argument("--orphan-minutes", type=float, default=30.0)
     p.add_argument("--json", action="store_true", dest="as_json")
 
@@ -141,7 +163,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    run_tail: list[str] | None = None
+    if "--" in raw_argv:
+        sep = raw_argv.index("--")
+        head, tail = raw_argv[:sep], raw_argv[sep + 1:]
+        idx = 0
+        while idx < len(head):
+            if head[idx] == "--root":
+                idx += 2
+            elif head[idx].startswith("--root=") or head[idx].startswith("-"):
+                idx += 1
+            else:
+                break
+        if idx < len(head) and head[idx] == "run":
+            raw_argv = head
+            run_tail = tail
+    args = parser.parse_args(raw_argv)
     store = TreeStore(Path(args.root))
     if args.cmd == "init":
         store.init(args.project, args.description, force=args.force)
@@ -149,8 +187,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     eng = TaskTreeEngine(store)
     if args.cmd == "add":
-        if not args.claim_handle_id and (args.claim_kind or args.claim_label or args.claim_ref):
-            parser.error("--claim-kind/--claim-label/--claim-ref require --claim-handle-id")
+        if not args.claim_handle_id and (
+            args.claim_kind or args.claim_label or args.claim_ref
+            or args.claim_pid is not None or args.claim_lease_minutes is not None or args.claim_heartbeat_file is not None
+        ):
+            parser.error("--claim-* options require --claim-handle-id")
         meta = dict(x.split("=", 1) for x in args.meta if "=" in x)
         n = eng.add_node(
             args.title, parent_id=args.parent, node_id=args.node_id, priority=args.priority,
@@ -158,12 +199,33 @@ def main(argv: list[str] | None = None) -> int:
             checklist=args.check_item, depends_on=args.depends_on, tags=args.tag, metadata=meta,
             claim_handle_id=args.claim_handle_id, claim_kind=args.claim_kind or "experiment",
             claim_label=args.claim_label, claim_ref=args.claim_ref,
+            claim_pid=args.claim_pid, claim_lease_minutes=args.claim_lease_minutes,
+            claim_heartbeat_file=args.claim_heartbeat_file,
         )
         suffix = f" [claimed: {args.claim_handle_id}]" if args.claim_handle_id else ""
         print(f"Added {n.id}: {n.title}{suffix}")
     elif args.cmd == "claim":
-        n = eng.claim_node(args.node_id, args.handle_id, args.kind, args.label, args.ref)
+        n = eng.claim_node(
+            args.node_id, args.handle_id, args.kind, args.label, args.ref,
+            pid=args.pid, lease_minutes=args.lease_minutes, heartbeat_file=args.heartbeat_file,
+        )
         print(f"Claimed {n.id} -> in_progress with handle {args.handle_id}")
+    elif args.cmd == "run":
+        cmd = list(run_tail) if run_tail is not None else list(args.command)
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            parser.error("tt run requires a command (e.g. `tt run T-1 --handle-id job-1 -- echo hi`)")
+        return eng.run_managed_command(
+            args.node_id,
+            args.handle_id,
+            cmd,
+            kind=args.kind,
+            label=args.label,
+            ref=args.ref,
+            lease_minutes=args.lease_minutes,
+            heartbeat_file=args.heartbeat_file,
+        )
     elif args.cmd == "check":
         it = eng.update_check_item(args.node_id, args.item_key, status=args.status, note=args.note)
         print(f"Checked {args.node_id}.{it.key} -> {it.status}")
@@ -196,7 +258,10 @@ def main(argv: list[str] | None = None) -> int:
         eng.update_node(args.node_id, status=args.status, priority=args.priority, blocked_reason=args.blocked_reason)
         print(f"Updated {args.node_id}")
     elif args.cmd == "handle":
-        eng.upsert_handle(args.node_id, args.handle_id, args.kind, args.label, status=args.status, ref=args.ref)
+        eng.upsert_handle(
+            args.node_id, args.handle_id, args.kind, args.label, status=args.status, ref=args.ref,
+            pid=args.pid, lease_minutes=args.lease_minutes, heartbeat_file=args.heartbeat_file,
+        )
         print(f"Updated handle {args.handle_id} on {args.node_id}")
     elif args.cmd == "ext":
         if args.delete:
@@ -223,7 +288,12 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"- [{n.note_id}] ({st}, {n.action}) on {n.node_id or 'ROOT'}: {n.text}")
     elif args.cmd == "doctor":
         repaired = eng.repair_health() if args.fix else None
-        rep = eng.audit_health(max_handle_age_hours=args.max_handle_age_hours, orphan_minutes=args.orphan_minutes)
+        rep = eng.audit_health(
+            max_handle_age_hours=args.max_handle_age_hours,
+            orphan_minutes=args.orphan_minutes,
+            default_lease_minutes=args.default_lease_minutes,
+            check_pids=not args.no_check_pids,
+        )
         if repaired is not None:
             rep["repaired"] = repaired
         if args.as_json:
