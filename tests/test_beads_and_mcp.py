@@ -62,17 +62,35 @@ class TestBeadsMcpAndServer(unittest.TestCase):
 
     def test_http_server_and_static_export(self) -> None:
         n1 = self.eng.add_node("Primary Track", priority="P0")
+        n2 = self.eng.add_node("Finished History", parent_id=n1.id, priority="P1")
+        self.eng.complete_node(n2.id, evidence="verified")
         self.eng.push_focus(n1.id, reason="start")
         snap = export_static_html(self.store, self.root / "snapshot.html")
         txt = snap.read_text(encoding="utf-8")
         self.assertIn("__TASKTREE_SNAPSHOT__", txt)
         self.assertIn("Primary Track", txt)
+        self.assertIn("Finished History", txt)
+        self.assertIn('class="flt-btn active" data-st="active"', txt)
+        self.assertIn('data-st="queued"', txt)
+        self.assertIn('data-st="done"', txt)
+        self.assertIn('data-st="all"', txt)
+        self.assertIn("已完成归档", txt)
+        self.assertIn("data-archive-toggle", txt)
+        self.assertNotIn('<link rel="stylesheet" href="app.css">', txt)
+        self.assertNotIn('<script src="app.js"></script>', txt)
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.store))
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
+                index_html = r.read().decode("utf-8")
+            self.assertIn('class="flt-btn active" data-st="active"', index_html)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/app.js", timeout=5) as r:
+                app_js = r.read().decode("utf-8")
+            self.assertIn("isPureDoneSubtree", app_js)
+            self.assertIn("FILTER_STORAGE_KEY", app_js)
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/tree", timeout=5) as r:
                 data = json.loads(r.read().decode())
             self.assertEqual(data["tree"]["active_node_id"], n1.id)

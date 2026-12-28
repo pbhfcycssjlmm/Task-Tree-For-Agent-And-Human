@@ -4,7 +4,14 @@
     in_progress: '进行中', preempted: '插队挂起', blocked: '阻塞',
     pending: '待做', paused: '暂停', done: '已完成', cancelled: '已取消'
   };
+  const FILTER_ZH = { active: '运行中', queued: '待办/暂停', done: '已完成', all: '全部' };
+  const ACTIVE_STATUSES = new Set(['in_progress', 'preempted', 'blocked']);
+  const QUEUED_STATUSES = new Set(['pending', 'paused']);
+  const DONE_STATUSES = new Set(['done', 'cancelled']);
+  const VALID_FILTERS = new Set(['active', 'queued', 'done', 'all']);
+  const FILTER_STORAGE_KEY = 'tasktree.statusFilter.v1';
   const PRIO_ORD = { P0: 0, P1: 1, P2: 2, P3: 3 };
+  const ST_ORD = { in_progress: 0, preempted: 1, blocked: 2, pending: 3, paused: 4, done: 5, cancelled: 6 };
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
   function fmtLocalTime(iso) {
     if (!iso) return '';
@@ -15,13 +22,35 @@
     return `${bj.getUTCFullYear()}-${pad(bj.getUTCMonth() + 1)}-${pad(bj.getUTCDate())} ${pad(bj.getUTCHours())}:${pad(bj.getUTCMinutes())}:${pad(bj.getUTCSeconds())} 北京时间`;
   }
 
+  const isStatic = Boolean(window.__TASKTREE_SNAPSHOT__);
+  function loadSavedFilter() {
+    if (isStatic) return 'active';
+    try {
+      const saved = window.localStorage.getItem(FILTER_STORAGE_KEY);
+      if (saved && VALID_FILTERS.has(saved)) return saved;
+    } catch (_) {}
+    return 'active';
+  }
+  function saveFilter(next) {
+    if (isStatic) return;
+    try { window.localStorage.setItem(FILTER_STORAGE_KEY, next); } catch (_) {}
+  }
+
   let payload = null;
   let lastRenderedSig = '';
   let selectedId = null;
-  let statusFilter = 'all';
+  let statusFilter = loadSavedFilter();
   let searchQ = '';
   const collapsed = new Set();
-  const isStatic = Boolean(window.__TASKTREE_SNAPSHOT__);
+  const expandedDoneGroups = new Set();
+
+  function statusBucket(st) {
+    if (ACTIVE_STATUSES.has(st)) return 'active';
+    if (QUEUED_STATUSES.has(st)) return 'queued';
+    if (DONE_STATUSES.has(st)) return 'done';
+    return 'queued';
+  }
+  function isTerminal(n) { return Boolean(n && DONE_STATUSES.has(n.status)); }
 
   async function loadData(force) {
     if (isStatic) {
@@ -46,15 +75,30 @@
   function childrenOf(nodes, pid) {
     return Object.values(nodes)
       .filter(n => (n.parent_id || null) === pid)
-      .sort((a, b) => (PRIO_ORD[a.priority] ?? 9) - (PRIO_ORD[b.priority] ?? 9) || a.id.localeCompare(b.id));
+      .sort((a, b) =>
+        (PRIO_ORD[a.priority] ?? 9) - (PRIO_ORD[b.priority] ?? 9) ||
+        (ST_ORD[a.status] ?? 9) - (ST_ORD[b.status] ?? 9) ||
+        a.id.localeCompare(b.id, undefined, { numeric: true })
+      );
+  }
+
+  function matchesFilter(n, flt) {
+    return flt === 'all' || statusBucket(n.status) === flt;
+  }
+
+  function matchesSearch(n) {
+    if (!searchQ) return true;
+    const hay = [
+      n.id, n.title, n.summary,
+      (n.tags || []).join(' '),
+      n.checkpoint ? n.checkpoint.summary : '',
+      n.checkpoint ? n.checkpoint.next_action : ''
+    ].join(' ').toLowerCase();
+    return hay.includes(searchQ);
   }
 
   function matchesNode(n) {
-    const stOk = statusFilter === 'all' || n.status === statusFilter;
-    if (!stOk) return false;
-    if (!searchQ) return true;
-    const hay = [n.id, n.title, n.summary, (n.tags || []).join(' '), n.checkpoint ? n.checkpoint.summary : ''].join(' ').toLowerCase();
-    return hay.includes(searchQ);
+    return matchesFilter(n, statusFilter) && matchesSearch(n);
   }
 
   function hasVisibleInSubtree(nodes, id) {
@@ -62,6 +106,42 @@
     if (!n) return false;
     if (matchesNode(n)) return true;
     return childrenOf(nodes, id).some(c => hasVisibleInSubtree(nodes, c.id));
+  }
+
+  function isPureDoneSubtree(nodes, id) {
+    const n = nodes[id];
+    if (!n || !isTerminal(n)) return false;
+    return childrenOf(nodes, id).every(c => isPureDoneSubtree(nodes, c.id));
+  }
+
+  function countVisibleSubtree(nodes, id) {
+    const n = nodes[id];
+    if (!n || !hasVisibleInSubtree(nodes, id)) return 0;
+    return 1 + childrenOf(nodes, id).reduce((acc, c) => acc + countVisibleSubtree(nodes, c.id), 0);
+  }
+
+  function computeBucketCounts(nodes) {
+    const out = { active: 0, queued: 0, done: 0, all: 0 };
+    Object.values(nodes || {}).forEach(n => {
+      out.all++;
+      out[statusBucket(n.status)]++;
+    });
+    return out;
+  }
+
+  function syncFilterTabs(nodes) {
+    const cnts = nodes ? computeBucketCounts(nodes) : null;
+    document.querySelectorAll('#status-filters .flt-btn').forEach(btn => {
+      const st = btn.getAttribute('data-st');
+      const isAct = st === statusFilter;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+      const cntEl = btn.querySelector('[data-cnt]');
+      if (cnts && cntEl && Object.prototype.hasOwnProperty.call(cnts, st)) {
+        cntEl.textContent = String(cnts[st]);
+      }
+    });
+    return cnts;
   }
 
   function renderTopbar(tree, resume) {
@@ -82,51 +162,122 @@
       `<span class="stat-chip">已完成 <strong>${c.done || 0}</strong></span>`;
   }
 
-  function renderTree(tree, rollups) {
+  function renderTree(tree, rollups, cnts) {
     const nodes = tree.nodes || {};
+    const totalNodes = Object.keys(nodes).length;
     const rootEl = document.getElementById('tree-root');
     let visibleCount = 0;
+    let matchedCount = 0;
+    let contextCount = 0;
+    let archivedCount = 0;
 
-    function buildBranch(pid) {
-      const kids = childrenOf(nodes, pid).filter(c => hasVisibleInSubtree(nodes, c.id));
-      if (!kids.length) return '';
-      return '<ul class="tree-branch">' + kids.map(n => {
-        visibleCount++;
-        const allKids = childrenOf(nodes, n.id);
-        const isCol = collapsed.has(n.id);
-        const rp = rollups[n.id] || { done: 0, total: 1, pct: 0 };
-        const cls = ['node-row', 'st-' + n.status];
-        if (n.id === selectedId) cls.push('selected');
-        if (n.id === tree.active_node_id) cls.push('is-active');
-        else if (n.status === 'preempted') cls.push('is-preempted');
-        const twisty = allKids.length
-          ? `<button type="button" class="twisty" data-toggle="${esc(n.id)}">${isCol ? '▸' : '▾'}</button>`
-          : '<span class="twisty">·</span>';
-        const prog = allKids.length
-          ? `<span class="prog-mini"><span class="prog-track"><span class="prog-fill" style="width:${rp.pct}%"></span></span>${rp.done}/${rp.total}</span>`
-          : '';
-        const handles = (n.async_handles || []).filter(h => h.status === 'running' || h.status === 'waiting')
-          .map(h => {
-            const tags = [];
-            if (h.pid != null) tags.push(`PID ${h.pid}`);
-            if (h.lease_minutes != null) tags.push(`TTL ${h.lease_minutes}m`);
-            if (h.heartbeat_file) tags.push('HB');
-            const badge = tags.length ? ` [${tags.join('·')}]` : '';
-            return `<span class="handle-chip">${esc(h.kind)}:${esc(h.label)}${esc(badge)}</span>`;
-          }).join('');
-        return `<li class="tree-item"><div class="${cls.join(' ')}" data-select="${esc(n.id)}">` +
-          `${twisty}<span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span>` +
-          `<span class="node-id">${esc(n.id)}</span>` +
-          `<span class="node-title">${esc(n.title)}</span>` +
-          `${handles}${prog}` +
-          `<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span>` +
-          `<span class="owner-tag">${esc(n.owner)}</span></div>` +
-          (!isCol ? buildBranch(n.id) : '') + '</li>';
-      }).join('') + '</ul>';
+    function renderNodeItem(n) {
+      const directMatch = matchesNode(n);
+      if (directMatch) matchedCount++;
+      else contextCount++;
+      visibleCount++;
+
+      const allKids = childrenOf(nodes, n.id);
+      const visKids = allKids.filter(c => hasVisibleInSubtree(nodes, c.id));
+      const isCol = collapsed.has(n.id);
+      const rp = rollups[n.id] || { done: 0, total: 1, pct: 0 };
+      const cls = ['node-row', 'st-' + n.status];
+      if (n.id === selectedId) cls.push('selected');
+      if (n.id === tree.active_node_id) cls.push('is-active');
+      else if (n.status === 'preempted') cls.push('is-preempted');
+      if (!directMatch) cls.push('is-context');
+
+      const twisty = visKids.length
+        ? `<button type="button" class="twisty" data-toggle="${esc(n.id)}" aria-expanded="${isCol ? 'false' : 'true'}">${isCol ? '▸' : '▾'}</button>`
+        : '<span class="twisty">·</span>';
+      const prog = allKids.length
+        ? `<span class="prog-mini"><span class="prog-track"><span class="prog-fill" style="width:${rp.pct}%"></span></span>${rp.done}/${rp.total}</span>`
+        : '';
+      const handles = (n.async_handles || []).filter(h => h.status === 'running' || h.status === 'waiting')
+        .map(h => {
+          const tags = [];
+          if (h.pid != null) tags.push(`PID ${h.pid}`);
+          if (h.lease_minutes != null) tags.push(`TTL ${h.lease_minutes}m`);
+          if (h.heartbeat_file) tags.push('HB');
+          const badge = tags.length ? ` [${tags.join('·')}]` : '';
+          return `<span class="handle-chip">${esc(h.kind)}:${esc(h.label)}${esc(badge)}</span>`;
+        }).join('');
+      const ctxTag = !directMatch ? '<span class="ctx-tag">路径</span>' : '';
+      return `<li class="tree-item"><div class="${cls.join(' ')}" data-select="${esc(n.id)}">` +
+        `${twisty}<span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span>` +
+        `<span class="node-id">${esc(n.id)}</span>` +
+        `<span class="node-title">${esc(n.title)}</span>` +
+        `${ctxTag}${handles}${prog}` +
+        `<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span>` +
+        `<span class="owner-tag">${esc(n.owner)}</span></div>` +
+        (!isCol ? buildBranch(n.id, isTerminal(n)) : '') + '</li>';
     }
 
-    rootEl.innerHTML = buildBranch(null) || '<div class="empty-hint">无匹配的任务节点</div>';
-    document.getElementById('tree-count').textContent = `显示 ${visibleCount} 个节点`;
+    function buildBranch(pid, parentIsTerminal) {
+      const kids = childrenOf(nodes, pid).filter(c => hasVisibleInSubtree(nodes, c.id));
+      if (!kids.length) return '';
+
+      const shouldGroupDone = statusFilter === 'all' && !parentIsTerminal && !searchQ;
+      let mainKids = kids;
+      const doneKids = [];
+      if (shouldGroupDone) {
+        mainKids = [];
+        kids.forEach(c => {
+          if (isPureDoneSubtree(nodes, c.id)) doneKids.push(c);
+          else mainKids.push(c);
+        });
+      }
+
+      let html = '<ul class="tree-branch">' + mainKids.map(renderNodeItem).join('');
+      if (doneKids.length) {
+        const groupKey = pid || '__ROOT__';
+        const isOpen = expandedDoneGroups.has(groupKey);
+        const totalDoneNodes = doneKids.reduce((acc, c) => acc + countVisibleSubtree(nodes, c.id), 0);
+        if (!isOpen) archivedCount += totalDoneNodes;
+        const subHint = totalDoneNodes > doneKids.length
+          ? `<span class="archive-sub">含 ${totalDoneNodes} 节点</span>`
+          : '';
+        html += `<li class="tree-item done-archive-item">` +
+          `<button type="button" class="done-archive-toggle${isOpen ? ' open' : ''}" data-archive-toggle="${esc(groupKey)}" aria-expanded="${isOpen ? 'true' : 'false'}">` +
+          `<span class="archive-chev">${isOpen ? '▾' : '▸'}</span>` +
+          `<span class="archive-lbl">已完成归档</span>` +
+          `<span class="archive-cnt">${doneKids.length}</span>` +
+          `${subHint}` +
+          `<span class="archive-hint">${isOpen ? '点击收起' : '点击展开'}</span>` +
+          `</button>` +
+          (isOpen ? `<ul class="tree-branch done-archive-list">${doneKids.map(renderNodeItem).join('')}</ul>` : '') +
+          `</li>`;
+      }
+      html += '</ul>';
+      return html;
+    }
+
+    const treeHtml = buildBranch(null, false);
+    if (treeHtml) {
+      rootEl.innerHTML = treeHtml;
+    } else if (totalNodes === 0) {
+      rootEl.innerHTML = '<div class="empty-hint">任务树为空，使用 tt add 添加首个任务节点</div>';
+    } else {
+      const actions = [];
+      if (searchQ) actions.push('<button type="button" class="act-btn" data-clear-search="1">清空搜索</button>');
+      if (statusFilter !== 'queued' && cnts.queued > 0) actions.push(`<button type="button" class="act-btn" data-set-filter="queued">查看待办/暂停 (${cnts.queued})</button>`);
+      if (statusFilter !== 'done' && cnts.done > 0) actions.push(`<button type="button" class="act-btn" data-set-filter="done">查看已完成 (${cnts.done})</button>`);
+      if (statusFilter !== 'all') actions.push(`<button type="button" class="act-btn" data-set-filter="all">查看全部 (${cnts.all})</button>`);
+      const fltLabel = FILTER_ZH[statusFilter] || statusFilter;
+      rootEl.innerHTML = `<div class="empty-state">` +
+        `<div class="empty-state-title">当前「${esc(fltLabel)}」视图无匹配任务${searchQ ? `（关键词：${esc(searchQ)}）` : ''}</div>` +
+        `<div class="empty-state-meta">总计 ${totalNodes} 个节点：运行中 ${cnts.active} · 待办/暂停 ${cnts.queued} · 已完成 ${cnts.done}</div>` +
+        `<div class="empty-state-actions">${actions.join('')}</div></div>`;
+    }
+
+    const countEl = document.getElementById('tree-count');
+    if (archivedCount > 0) {
+      countEl.textContent = `展开 ${visibleCount} 个 · 已折叠归档 ${archivedCount} 个 / 共 ${totalNodes} 个节点`;
+    } else if (contextCount > 0) {
+      countEl.textContent = `匹配 ${matchedCount} 个 + ${contextCount} 个父路径 / 共 ${totalNodes} 个节点`;
+    } else {
+      countEl.textContent = `显示 ${visibleCount} / ${totalNodes} 个节点`;
+    }
   }
 
   function renderSideRail(tree, resume) {
@@ -187,7 +338,10 @@
       `<div class="stack-meta" title="UTC: ${esc(n.created_at)}">${esc(n.author)} · ${esc(fmtLocalTime(n.created_at))}</div></div>`
     ).join('') : '<div class="empty-hint">暂无人类异步批注</div>';
 
-    if (!selectedId || !nodes[selectedId]) selectedId = tree.active_node_id || Object.keys(nodes)[0] || null;
+    if (!selectedId || !nodes[selectedId]) {
+      const firstActive = Object.values(nodes).find(n => ACTIVE_STATUSES.has(n.status));
+      selectedId = tree.active_node_id || (firstActive && firstActive.id) || Object.keys(nodes)[0] || null;
+    }
     renderDetail(nodes, selectedId, tree.active_node_id);
   }
 
@@ -230,8 +384,9 @@
 
   function render() {
     if (!payload || !payload.tree) return;
+    const cnts = syncFilterTabs(payload.tree.nodes || {});
     renderTopbar(payload.tree, payload.resume || {});
-    renderTree(payload.tree, payload.rollups || {});
+    renderTree(payload.tree, payload.rollups || {}, cnts);
     renderSideRail(payload.tree, payload.resume || {});
     const btnPop = document.getElementById('btn-pop-focus');
     const subBtn = document.getElementById('inbox-submit');
@@ -241,12 +396,34 @@
     }
   }
 
+  function applyFilter(next) {
+    if (!VALID_FILTERS.has(next)) return;
+    statusFilter = next;
+    saveFilter(next);
+    render();
+  }
+
   document.addEventListener('click', async e => {
     const tog = e.target.closest('[data-toggle]');
     if (tog) {
       e.stopPropagation();
       const id = tog.getAttribute('data-toggle');
       collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id);
+      render(); return;
+    }
+    const arc = e.target.closest('[data-archive-toggle]');
+    if (arc) {
+      e.stopPropagation();
+      const key = arc.getAttribute('data-archive-toggle');
+      expandedDoneGroups.has(key) ? expandedDoneGroups.delete(key) : expandedDoneGroups.add(key);
+      render(); return;
+    }
+    const fltJump = e.target.closest('[data-set-filter]');
+    if (fltJump) { applyFilter(fltJump.getAttribute('data-set-filter')); return; }
+    if (e.target.closest('[data-clear-search]')) {
+      searchQ = '';
+      const inp = document.getElementById('search-input');
+      if (inp) inp.value = '';
       render(); return;
     }
     const sel = e.target.closest('[data-select]');
@@ -267,16 +444,24 @@
 
   document.getElementById('status-filters').addEventListener('click', e => {
     const b = e.target.closest('[data-st]'); if (!b) return;
-    statusFilter = b.getAttribute('data-st');
-    document.querySelectorAll('.flt-btn').forEach(x => x.classList.toggle('active', x === b));
-    render();
+    applyFilter(b.getAttribute('data-st'));
   });
   document.getElementById('search-input').addEventListener('input', e => { searchQ = (e.target.value || '').trim().toLowerCase(); render(); });
   document.addEventListener('keydown', e => { if (e.key === '/' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') { e.preventDefault(); document.getElementById('search-input').focus(); } });
-  document.getElementById('btn-expand-all').addEventListener('click', () => { collapsed.clear(); render(); });
+  document.getElementById('btn-expand-all').addEventListener('click', () => {
+    collapsed.clear();
+    expandedDoneGroups.add('__ROOT__');
+    if (payload && payload.tree && payload.tree.nodes) {
+      Object.values(payload.tree.nodes).forEach(n => {
+        if (!isTerminal(n)) expandedDoneGroups.add(n.id);
+      });
+    }
+    render();
+  });
   document.getElementById('btn-collapse-done').addEventListener('click', () => {
     if (!payload) return;
-    Object.values(payload.tree.nodes || {}).forEach(n => { if (n.status === 'done') collapsed.add(n.id); });
+    expandedDoneGroups.clear();
+    Object.values(payload.tree.nodes || {}).forEach(n => { if (isTerminal(n)) collapsed.add(n.id); });
     render();
   });
   document.getElementById('btn-refresh').addEventListener('click', () => loadData(true));
@@ -302,6 +487,7 @@
     } else { msg.textContent = '失败: ' + (res.error || ''); }
   });
 
+  syncFilterTabs(null);
   loadData();
   if (!isStatic) setInterval(loadData, 2000);
 })();
