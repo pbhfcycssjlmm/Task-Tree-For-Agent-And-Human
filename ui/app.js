@@ -6,6 +6,14 @@
   };
   const PRIO_ORD = { P0: 0, P1: 1, P2: 2, P3: 3 };
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+  function fmtLocalTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso);
+    const pad = n => String(n).padStart(2, '0');
+    const bj = new Date(d.getTime() + 8 * 3600 * 1000);
+    return `${bj.getUTCFullYear()}-${pad(bj.getUTCMonth() + 1)}-${pad(bj.getUTCDate())} ${pad(bj.getUTCHours())}:${pad(bj.getUTCMinutes())}:${pad(bj.getUTCSeconds())} 北京时间`;
+  }
 
   let payload = null;
   let lastRenderedSig = '';
@@ -60,7 +68,9 @@
     const mp = document.getElementById('mode-pill');
     mp.textContent = isStatic ? 'STATIC SNAPSHOT' : 'LIVE · 2s REFRESH';
     mp.className = 'mode-pill' + (isStatic ? ' static' : '');
-    document.getElementById('updated-ts').textContent = '更新: ' + (tree.updated_at || '');
+    const tsEl = document.getElementById('updated-ts');
+    tsEl.textContent = '更新: ' + fmtLocalTime(tree.updated_at || '');
+    tsEl.title = 'UTC: ' + (tree.updated_at || '');
     const c = resume.counts || {};
     const tot = Object.keys(tree.nodes || {}).length;
     document.getElementById('top-stats').innerHTML =
@@ -161,7 +171,7 @@
       `<div><strong>${esc(n.note_id)}</strong> [${esc(n.action)}] → <code>${esc(n.node_id || 'ROOT')}</code> ` +
       `<span class="pill ${n.acked ? 'st-done' : 'st-in_progress'}">${n.acked ? '已消费' : '待 Agent 读取'}</span></div>` +
       `<div style="margin-top:3px">${esc(n.text)}</div>` +
-      `<div class="stack-meta">${esc(n.author)} · ${esc(n.created_at)}</div></div>`
+      `<div class="stack-meta" title="UTC: ${esc(n.created_at)}">${esc(n.author)} · ${esc(fmtLocalTime(n.created_at))}</div></div>`
     ).join('') : '<div class="empty-hint">暂无人类异步批注</div>';
 
     if (!selectedId || !nodes[selectedId]) selectedId = tree.active_node_id || Object.keys(nodes)[0] || null;
