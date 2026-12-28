@@ -262,6 +262,11 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   border: 1px solid var(--border); padding: 0 6px; border-radius: 5px; line-height: 1.55;
   white-space: nowrap;
 }
+.node-updated, .detail-updated {
+  font-size: 11px; color: var(--ink-soft); font-variant-numeric: tabular-nums;
+  white-space: nowrap; line-height: 1.55;
+}
+.detail-updated { margin-left: auto; }
 .prog-mini {
   display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-family: var(--mono);
   font-variant-numeric: tabular-nums; color: var(--ink-soft);

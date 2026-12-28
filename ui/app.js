@@ -30,6 +30,48 @@
     return `${bj.getUTCFullYear()}-${pad(bj.getUTCMonth() + 1)}-${pad(bj.getUTCDate())} ${pad(bj.getUTCHours())}:${pad(bj.getUTCMinutes())}:${pad(bj.getUTCSeconds())}`;
   }
 
+  function fmtShortTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    const pad = n => String(n).padStart(2, '0');
+    const bj = new Date(d.getTime() + 8 * 3600 * 1000);
+    return `${pad(bj.getUTCMonth() + 1)}/${pad(bj.getUTCDate())} ${pad(bj.getUTCHours())}:${pad(bj.getUTCMinutes())}`;
+  }
+
+  function nodeOwnLatestIso(n) {
+    if (!n) return '';
+    const cands = [n.updated_at, n.created_at, n.checkpoint && n.checkpoint.saved_at];
+    (n.async_handles || []).forEach(h => { if (h && h.updated_at) cands.push(h.updated_at); });
+    (n.evidence || []).forEach(e => { if (e && e.added_at) cands.push(e.added_at); });
+    let bestIso = '';
+    let bestMs = -1;
+    cands.forEach(ts => {
+      if (!ts) return;
+      const ms = Date.parse(ts);
+      if (!isNaN(ms) && ms > bestMs) { bestMs = ms; bestIso = ts; }
+    });
+    return bestIso;
+  }
+
+  function latestProgressIso(nodes, id, seen) {
+    const visited = seen || new Set();
+    if (!id || visited.has(id)) return '';
+    visited.add(id);
+    const n = nodes && nodes[id];
+    if (!n) return '';
+    let bestIso = nodeOwnLatestIso(n);
+    let bestMs = bestIso ? Date.parse(bestIso) : -1;
+    Object.values(nodes).forEach(c => {
+      if ((c.parent_id || null) !== id) return;
+      const subIso = latestProgressIso(nodes, c.id, visited);
+      if (!subIso) return;
+      const ms = Date.parse(subIso);
+      if (!isNaN(ms) && ms > bestMs) { bestMs = ms; bestIso = subIso; }
+    });
+    return bestIso;
+  }
+
   function renderRef(ref) {
     if (!ref) return '';
     const s = String(ref);
@@ -316,6 +358,10 @@
       const prog = allKids.length
         ? `<span class="prog-mini" title="子任务完成进度"><span class="prog-track"><span class="prog-fill" style="width:${rp.pct}%"></span></span>${rp.done}/${rp.total}</span>`
         : '';
+      const latestIso = latestProgressIso(nodes, n.id);
+      const updTag = latestIso
+        ? `<span class="node-updated mono" title="最新进度更新：${esc(fmtLocalTime(latestIso))} UTC+8">${esc(fmtShortTime(latestIso))}</span>`
+        : '';
       const ctxTag = !directMatch ? '<span class="ctx-tag">路径</span>' : '';
 
       const runningH = (n.async_handles || []).filter(h => h.status === 'running' || h.status === 'waiting');
@@ -335,7 +381,7 @@
         `<div class="node-main">` +
         `<span class="node-lead">${twisty}<span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="node-id">${esc(n.id)}</span>${focusDot}</span>` +
         `<span class="node-title">${esc(n.title)}</span>` +
-        `<span class="node-meta">${ctxTag}${prog}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span><span class="owner-tag">${esc(n.owner)}</span></span>` +
+        `<span class="node-meta">${ctxTag}${prog}${updTag}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span><span class="owner-tag">${esc(n.owner)}</span></span>` +
         `</div>${handlesRow}</div>` +
         (!isCol ? buildBranch(n.id, isTerminal(n)) : '') + '</li>';
     }
@@ -485,9 +531,13 @@
         n.evidence.map(e => `<div class="ev-item">${esc(e.note)}${e.ref ? ' ' + renderRef(e.ref) : ''}</div>`).join('') + `</div>`
       : '';
 
+    const latestIso = latestProgressIso(nodes, n.id);
+    const detailUpdHtml = latestIso
+      ? `<span class="detail-updated mono" title="创建：${esc(fmtLocalTime(n.created_at))} UTC+8&#10;最新进度：${esc(fmtLocalTime(latestIso))} UTC+8">更新 ${esc(fmtShortTime(latestIso))}</span>`
+      : '';
     el.innerHTML =
       `<div class="detail-header">` +
-      `<div class="detail-top-meta"><span class="detail-id-pill">${esc(n.id)}</span><span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span>${focusTag}<span class="owner-tag">${esc(n.owner)}</span></div>` +
+      `<div class="detail-top-meta"><span class="detail-id-pill">${esc(n.id)}</span><span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span>${focusTag}<span class="owner-tag">${esc(n.owner)}</span>${detailUpdHtml}</div>` +
       `<h2 class="detail-title-h2">${esc(n.title)}</h2>` +
       detailActionsHtml +
       `</div>` +
