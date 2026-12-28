@@ -120,17 +120,6 @@ def make_handler(store: TreeStore) -> type[BaseHTTPRequestHandler]:
                 if parsed.path == "/api/focus/pop":
                     restored = eng.pop_focus(note=str(body.get("note") or "human pop"))
                     return self._send_json({"ok": True, "restored": restored})
-                if parsed.path == "/api/resource/status":
-                    slot = eng.set_resource(
-                        str(body["resource_id"]),
-                        group=str(body.get("group") or ""),
-                        status=str(body["status"]),
-                        note=str(body.get("note") or ""),
-                    )
-                    return self._send_json({"ok": True, "resource_id": slot.resource_id, "status": slot.status})
-                if parsed.path == "/api/audit/spawn":
-                    node = eng.spawn_audit(reason=str(body.get("reason") or "Triggered by human in Web UI"))
-                    return self._send_json({"ok": True, "node_id": node.id})
                 self.send_error(HTTPStatus.NOT_FOUND)
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=400)

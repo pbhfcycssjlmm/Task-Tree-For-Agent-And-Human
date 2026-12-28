@@ -57,20 +57,18 @@ python3 -m task_tree export-html -o tasktree_snapshot.html
 
 ```bash
 # Bidirectional sync with steveyegge/beads
-# Parallel Resource Pool & Conflict-Free Dispatch (v0.2.0)
-python3 -m task_tree resource set gpu-node-1 --group a5 --status idle
-python3 -m task_tree resource set gpu-node-9 --group a5 --status excluded --note "colleague reserved"
-python3 -m task_tree dispatch --group a5
-python3 -m task_tree handle T-2 --handle-id exp-1 --label "Run A" --resource gpu-node-1
+# Generic Parallel Ready-Task Query (zero machine coupling; respects depends_on & exclusive:<group> tags)
+python3 -m task_tree ready --limit 3 --tag gpu --json
 
-# Mechanical Periodic Self-Audit Gate (v0.2.0)
-python3 -m task_tree audit configure --every-n-done 5 --every-hours 12 \
-  --dim "1. Goal alignment" --dim "2. Ablation fairness" --dim "3. Code hygiene"
-python3 -m task_tree audit spawn
-python3 -m task_tree audit complete T-9 --checks-json checks.json --report audits/r1.md
+# Generic Structured Checklist Gate (powers release/PR/self-audit gates via external plugins)
+python3 -m task_tree add "Milestone Review" --priority P0 --check-item "c1=Goal alignment" --check-item "c2=Data fairness"
+python3 -m task_tree check T-5 c1 --status pass --note "Verified against spec"
+python3 -m task_tree check T-5 c2 --status pass --note "Single-var A/B clean"
+python3 -m task_tree done T-5 --evidence "All checklist items verified"
 
-# Native Antigravity hooks.json Adapter (SessionStart / PreInvocation / PreToolUse)
-python3 -m task_tree --root /path/to/workspace hook-emit --event SessionStart
+# Generic Extension Panel & Agent Lifecycle Hook Adapter (plug in your own private scripts)
+python3 -m task_tree ext my_panel --json '{"title":"External Status","status":"ok","banner":"All green"}'
+python3 -m task_tree --root /path/to/workspace hook-emit --event SessionStart --extra-context-cmd "./my_private_plugin.py"
 
 # Bidirectional steveyegge/beads Interop
 python3 -m task_tree beads-import .beads/issues.jsonl

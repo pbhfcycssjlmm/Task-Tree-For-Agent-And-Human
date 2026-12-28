@@ -18,8 +18,7 @@ VALID_STATUSES = (
     "cancelled",
 )
 VALID_PRIORITIES = ("P0", "P1", "P2", "P3")
-VALID_RESOURCE_STATUSES = ("idle", "excluded", "maintenance")
-VALID_AUDIT_ITEM_STATUSES = ("pass", "fixed", "deferred", "fail")
+VALID_CHECK_STATUSES = ("pending", "pass", "fixed", "deferred", "fail")
 TERMINAL_STATUSES = {"done", "cancelled"}
 
 
@@ -49,15 +48,35 @@ class Checkpoint:
 
 
 @dataclass
+class CheckItem:
+    """Generic structured checklist item on a TaskNode (powers review/audit/release gates)."""
+
+    key: str
+    label: str
+    status: str = "pending"  # pending | pass | fixed | deferred | fail
+    note: str = ""
+    updated_at: str = field(default_factory=utc_now)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "CheckItem":
+        return cls(
+            key=str(d["key"]),
+            label=str(d.get("label") or d["key"]),
+            status=str(d.get("status", "pending")),
+            note=str(d.get("note", "")),
+            updated_at=str(d.get("updated_at") or utc_now()),
+        )
+
+
+@dataclass
 class AsyncHandle:
-    """External long-running job handle (CI run, GPU/NPU job, PR review, cron)."""
+    """Generic external long-running job handle (CI run, experiment, PR review, cron)."""
 
     handle_id: str
     kind: str  # e.g. "experiment", "pr", "cron", "subagent", "ci"
     label: str
     status: str = "running"  # running | waiting | done | failed
     ref: str = ""
-    resource: str = ""  # optional bound slot/machine id for parallel conflict guards
     updated_at: str = field(default_factory=utc_now)
 
     @classmethod
@@ -68,89 +87,7 @@ class AsyncHandle:
             label=str(d.get("label", "")),
             status=str(d.get("status", "running")),
             ref=str(d.get("ref", "")),
-            resource=str(d.get("resource", "")),
             updated_at=str(d.get("updated_at") or utc_now()),
-        )
-
-
-@dataclass
-class ResourceSlot:
-    """Execution slot (e.g., GPU/NPU node, CI runner, testbed) for parallel dispatch & exclusion guards."""
-
-    resource_id: str
-    group: str = "default"
-    status: str = "idle"  # idle | excluded | maintenance
-    note: str = ""
-    updated_at: str = field(default_factory=utc_now)
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "ResourceSlot":
-        return cls(
-            resource_id=str(d["resource_id"]),
-            group=str(d.get("group", "default")),
-            status=str(d.get("status", "idle")),
-            note=str(d.get("note", "")),
-            updated_at=str(d.get("updated_at") or utc_now()),
-        )
-
-
-@dataclass
-class AuditPolicy:
-    """Recurring self-audit cadence and mandatory checklist dimensions."""
-
-    name: str = "Periodic Self-Audit"
-    enabled: bool = False
-    every_n_done: int = 5
-    every_hours: float = 12.0
-    dimensions: list[str] = field(default_factory=list)
-    required_command: str = ""
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any] | None) -> "AuditPolicy | None":
-        if not d:
-            return None
-        return cls(
-            name=str(d.get("name", "Periodic Self-Audit")),
-            enabled=bool(d.get("enabled", False)),
-            every_n_done=max(1, int(d.get("every_n_done", 5))),
-            every_hours=max(0.5, float(d.get("every_hours", 12.0))),
-            dimensions=[str(x) for x in d.get("dimensions", []) if str(x).strip()],
-            required_command=str(d.get("required_command", "")),
-        )
-
-
-@dataclass
-class AuditRecord:
-    """Completed self-audit evidence record tied to all required checklist dimensions."""
-
-    audit_id: str
-    node_id: str
-    completed_at: str = field(default_factory=utc_now)
-    done_count_at_audit: int = 0
-    verdict: str = "PASS"
-    report_path: str = ""
-    summary: str = ""
-    checks: dict[str, dict[str, str]] = field(default_factory=dict)
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "AuditRecord":
-        raw_checks = d.get("checks") or {}
-        checks = {
-            str(k): {
-                "status": str((v or {}).get("status", "pass")),
-                "finding": str((v or {}).get("finding", "")),
-            }
-            for k, v in raw_checks.items()
-        }
-        return cls(
-            audit_id=str(d["audit_id"]),
-            node_id=str(d.get("node_id", "")),
-            completed_at=str(d.get("completed_at") or utc_now()),
-            done_count_at_audit=int(d.get("done_count_at_audit", 0)),
-            verdict=str(d.get("verdict", "PASS")),
-            report_path=str(d.get("report_path", "")),
-            summary=str(d.get("summary", "")),
-            checks=checks,
         )
 
 
@@ -227,8 +164,10 @@ class TaskNode:
     owner: str = "agent"  # agent | human | shared
     summary: str = ""
     acceptance_criteria: list[str] = field(default_factory=list)
+    checklist: list[CheckItem] = field(default_factory=list)
     depends_on: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
     checkpoint: Checkpoint | None = None
     evidence: list[EvidenceItem] = field(default_factory=list)
     async_handles: list[AsyncHandle] = field(default_factory=list)
@@ -250,8 +189,10 @@ class TaskNode:
             owner=str(d.get("owner", "agent")),
             summary=str(d.get("summary", "")),
             acceptance_criteria=[str(x) for x in d.get("acceptance_criteria", [])],
+            checklist=[CheckItem.from_dict(x) for x in d.get("checklist", [])],
             depends_on=[str(x) for x in d.get("depends_on", [])],
             tags=[str(x) for x in d.get("tags", [])],
+            metadata=dict(d.get("metadata") or {}),
             checkpoint=Checkpoint.from_dict(d.get("checkpoint")),
             evidence=[EvidenceItem.from_dict(x) for x in d.get("evidence", [])],
             async_handles=[AsyncHandle.from_dict(x) for x in d.get("async_handles", [])],

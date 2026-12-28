@@ -1,37 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Task-Tree engine: hierarchy ops, Focus/Interrupt preemption stack, gates & resume."""
+"""Task-Tree engine: hierarchy ops, Focus/Interrupt preemption stack, checklist gates & resume."""
 from __future__ import annotations
 
-import datetime as dt
 from typing import Any
 
 from .models import (
     AsyncHandle,
-    AuditPolicy,
-    AuditRecord,
+    CheckItem,
     Checkpoint,
     EvidenceItem,
     FocusFrame,
     HumanNote,
-    ResourceSlot,
     TERMINAL_STATUSES,
     TaskNode,
-    VALID_AUDIT_ITEM_STATUSES,
+    VALID_CHECK_STATUSES,
     VALID_PRIORITIES,
-    VALID_RESOURCE_STATUSES,
     VALID_STATUSES,
     utc_now,
 )
 from .store import TreeDoc, TreeStore
-
-
-def _parse_utc(ts: str) -> dt.datetime | None:
-    if not ts:
-        return None
-    try:
-        return dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
-        return None
 
 
 class TaskTreeEngine:
@@ -101,7 +88,46 @@ class TaskTreeEngine:
         pct = round(done_sum / max(tot_sum, 1) * 100.0, 1)
         return {"done": done_sum, "total": tot_sum, "pct": pct}
 
-    # --- Node mutations ----------------------------------------------------
+    def ready_batch(self, *, limit: int = 5, tag: str | None = None) -> list[dict[str, Any]]:
+        """Return up to `limit` mutually independent ready leaf tasks.
+
+        Filters out nodes that already hold active (`running`/`waiting`) handles
+        and enforces mutual exclusion across `exclusive:<group>` tags so external
+        schedulers/executors can dispatch returned tasks safely in parallel.
+        """
+        doc = self.store.load()
+        busy_ids = {
+            n.id for n in doc.nodes.values()
+            if any(h.status in ("running", "waiting") for h in n.async_handles)
+        }
+        prio_ord = {p: i for i, p in enumerate(VALID_PRIORITIES)}
+        cands = [
+            n for n in sorted(doc.nodes.values(), key=lambda x: (prio_ord.get(x.priority, 9), x.id))
+            if self.is_ready(doc, n) and not self.children_of(doc, n.id) and n.id not in busy_ids
+        ]
+        if tag:
+            t_low = tag.strip().lower()
+            cands = [n for n in cands if any(x.lower() == t_low for x in n.tags)]
+        picked: list[dict[str, Any]] = []
+        used_excl: set[str] = set()
+        for n in cands:
+            if len(picked) >= max(1, int(limit)):
+                break
+            excl = {t for t in n.tags if t.startswith("exclusive:")}
+            if excl & used_excl:
+                continue
+            used_excl.update(excl)
+            picked.append({
+                "id": n.id,
+                "title": n.title,
+                "priority": n.priority,
+                "parent_id": n.parent_id,
+                "tags": list(n.tags),
+                "metadata": dict(n.metadata),
+            })
+        return picked
+
+    # --- Node mutations & Checklist Gate -----------------------------------
 
     def add_node(
         self,
@@ -113,8 +139,10 @@ class TaskTreeEngine:
         owner: str = "agent",
         summary: str = "",
         acceptance_criteria: list[str] | None = None,
+        checklist: list[str | dict[str, Any]] | None = None,
         depends_on: list[str] | None = None,
         tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
         status: str = "pending",
     ) -> TaskNode:
         doc = self.store.load()
@@ -131,6 +159,19 @@ class TaskTreeEngine:
         for dep in deps:
             if dep not in doc.nodes:
                 raise KeyError(f"Dependency {dep!r} not found")
+        items: list[CheckItem] = []
+        for idx, raw in enumerate(checklist or [], 1):
+            if isinstance(raw, dict):
+                items.append(CheckItem.from_dict(raw))
+            else:
+                s = str(raw).strip()
+                if not s:
+                    continue
+                if "=" in s:
+                    k, lbl = s.split("=", 1)
+                    items.append(CheckItem(key=k.strip(), label=lbl.strip()))
+                else:
+                    items.append(CheckItem(key=f"C-{idx}", label=s))
         node = TaskNode(
             id=nid,
             title=title.strip(),
@@ -140,8 +181,10 @@ class TaskTreeEngine:
             owner=owner,
             summary=summary.strip(),
             acceptance_criteria=[c.strip() for c in (acceptance_criteria or []) if c.strip()],
+            checklist=items,
             depends_on=deps,
             tags=[t.strip() for t in (tags or []) if t.strip()],
+            metadata=dict(metadata or {}),
         )
         doc.nodes[nid] = node
         doc.next_seq += 1
@@ -151,6 +194,36 @@ class TaskTreeEngine:
                 doc.focus_stack.append(FocusFrame(node_id=nid, reason="started"))
         self.store.save(doc, event={"type": "add", "node_id": nid, "parent_id": parent_id, "title": node.title})
         return node
+
+    def update_check_item(self, node_id: str, item_key: str, *, status: str, note: str = "") -> CheckItem:
+        if status not in VALID_CHECK_STATUSES:
+            raise ValueError(f"Invalid check status {status!r}; expected {VALID_CHECK_STATUSES}")
+        doc = self.store.load()
+        node = self._require(doc, node_id)
+        for item in node.checklist:
+            if item.key == item_key or item.label == item_key:
+                item.status = status
+                if note.strip():
+                    item.note = note.strip()
+                item.updated_at = utc_now()
+                node.updated_at = utc_now()
+                self.store.save(doc, event={"type": "check_update", "node_id": node_id, "key": item.key, "status": status})
+                return item
+        raise KeyError(f"Checklist item {item_key!r} not found on {node_id}")
+
+    def set_extension(self, key: str, payload: dict[str, Any] | None) -> dict[str, Any]:
+        """Store or remove a namespaced external extension payload (rendered generically in UI)."""
+        doc = self.store.load()
+        k = key.strip()
+        if not k:
+            raise ValueError("Extension key must be non-empty")
+        if payload is None:
+            doc.extensions.pop(k, None)
+            self.store.save(doc, event={"type": "ext_delete", "key": k})
+            return {}
+        doc.extensions[k] = payload
+        self.store.save(doc, event={"type": "ext_set", "key": k})
+        return payload
 
     def update_node(
         self,
@@ -215,7 +288,6 @@ class TaskTreeEngine:
         checkpoint_next: str = "",
         artifacts: list[str] | None = None,
     ) -> TaskNode:
-        """Switch active focus to `node_id`, automatically preempting & checkpointing the previous focus."""
         doc = self.store.load()
         target = self._require(doc, node_id)
         if target.status in TERMINAL_STATUSES:
@@ -237,7 +309,6 @@ class TaskTreeEngine:
             if not doc.focus_stack or doc.focus_stack[-1].node_id != prev_id:
                 doc.focus_stack.append(FocusFrame(node_id=prev_id, reason="auto-captured"))
 
-        # Deduplicate target if already on stack, then push to top
         doc.focus_stack = [f for f in doc.focus_stack if f.node_id != node_id]
         doc.focus_stack.append(FocusFrame(node_id=node_id, reason=reason, preempted_node_id=prev_id))
         target.status = "in_progress"
@@ -247,7 +318,6 @@ class TaskTreeEngine:
         return target
 
     def pop_focus(self, *, note: str = "") -> str | None:
-        """Pop the top focus frame and restore the most recent non-terminal suspended node."""
         doc = self.store.load()
         popped = doc.focus_stack.pop().node_id if doc.focus_stack else doc.active_node_id
         if popped and popped in doc.nodes and doc.nodes[popped].status == "in_progress":
@@ -279,6 +349,12 @@ class TaskTreeEngine:
     def complete_node(self, node_id: str, *, evidence: str = "", ref: str = "", force: bool = False) -> TaskNode:
         doc = self.store.load()
         node = self._require(doc, node_id)
+        if node.checklist and not force:
+            unresolved = [c.key for c in node.checklist if c.status == "pending" or not c.note.strip()]
+            if unresolved:
+                raise ValueError(
+                    f"Node {node_id} has {len(unresolved)} incomplete checklist item(s) without status/note: {unresolved}"
+                )
         if node.acceptance_criteria and not evidence.strip() and not node.evidence and not force:
             raise ValueError(
                 f"Node {node_id} has acceptance criteria ({len(node.acceptance_criteria)}); "
@@ -293,307 +369,21 @@ class TaskTreeEngine:
         return node
 
     def upsert_handle(
-        self,
-        node_id: str,
-        handle_id: str,
-        kind: str,
-        label: str,
-        *,
-        status: str = "running",
-        ref: str = "",
-        resource: str = "",
+        self, node_id: str, handle_id: str, kind: str, label: str, *, status: str = "running", ref: str = ""
     ) -> AsyncHandle:
         doc = self.store.load()
         node = self._require(doc, node_id)
-        res_id = resource.strip()
-        if res_id and status in ("running", "waiting"):
-            slot = doc.resources.get(res_id)
-            if slot and slot.status in ("excluded", "maintenance"):
-                raise ValueError(
-                    f"Resource {res_id!r} is {slot.status} ({slot.note or 'no reason'}); "
-                    "cannot lease it to an active handle."
-                )
-            for other_n in doc.nodes.values():
-                for oh in other_n.async_handles:
-                    if oh.handle_id != handle_id and oh.resource == res_id and oh.status in ("running", "waiting"):
-                        raise ValueError(
-                            f"Resource conflict: {res_id!r} is already leased by handle "
-                            f"{oh.handle_id!r} on {other_n.id} ({oh.label})."
-                        )
         for h in node.async_handles:
             if h.handle_id == handle_id:
                 h.kind, h.label, h.status, h.ref, h.updated_at = kind, label, status, ref, utc_now()
-                if resource or status in ("done", "failed"):
-                    h.resource = res_id if resource else h.resource
                 node.updated_at = utc_now()
-                self.store.save(doc, event={"type": "handle_update", "node_id": node_id, "handle_id": handle_id, "status": status, "resource": h.resource})
+                self.store.save(doc, event={"type": "handle_update", "node_id": node_id, "handle_id": handle_id, "status": status})
                 return h
-        h = AsyncHandle(handle_id=handle_id, kind=kind, label=label, status=status, ref=ref, resource=res_id)
+        h = AsyncHandle(handle_id=handle_id, kind=kind, label=label, status=status, ref=ref)
         node.async_handles.append(h)
         node.updated_at = utc_now()
-        self.store.save(doc, event={"type": "handle_add", "node_id": node_id, "handle_id": handle_id, "status": status, "resource": res_id})
+        self.store.save(doc, event={"type": "handle_add", "node_id": node_id, "handle_id": handle_id, "status": status})
         return h
-
-    # --- Resource Pool & Parallel Dispatch Planning ------------------------
-
-    def set_resource(
-        self, resource_id: str, *, group: str = "default", status: str = "idle", note: str = ""
-    ) -> ResourceSlot:
-        if status not in VALID_RESOURCE_STATUSES:
-            raise ValueError(f"Invalid resource status {status!r}; expected {VALID_RESOURCE_STATUSES}")
-        doc = self.store.load()
-        rid = resource_id.strip()
-        if not rid:
-            raise ValueError("resource_id must be non-empty")
-        existing = doc.resources.get(rid)
-        slot = ResourceSlot(
-            resource_id=rid,
-            group=(group or (existing.group if existing else "default")).strip(),
-            status=status,
-            note=note.strip() if note else (existing.note if existing and status == existing.status else note.strip()),
-        )
-        doc.resources[rid] = slot
-        self.store.save(doc, event={"type": "resource_set", "resource_id": rid, "group": slot.group, "status": status})
-        return slot
-
-    def resource_snapshot(self, doc: TreeDoc | None = None) -> list[dict[str, Any]]:
-        d = doc or self.store.load()
-        leases: dict[str, dict[str, str]] = {}
-        for n in d.nodes.values():
-            for h in n.async_handles:
-                if h.resource and h.status in ("running", "waiting"):
-                    leases[h.resource] = {"node_id": n.id, "handle_id": h.handle_id, "label": h.label, "status": h.status}
-        out: list[dict[str, Any]] = []
-        for rid in sorted(d.resources):
-            slot = d.resources[rid]
-            lease = leases.get(rid)
-            eff = "busy" if (slot.status == "idle" and lease) else slot.status
-            out.append({
-                "resource_id": slot.resource_id,
-                "group": slot.group,
-                "status": slot.status,
-                "effective_status": eff,
-                "note": slot.note,
-                "leased_by": lease,
-                "updated_at": slot.updated_at,
-            })
-        return out
-
-    def plan_parallel_dispatch(
-        self, *, group: str | None = None, resources: list[str] | None = None
-    ) -> dict[str, Any]:
-        """Match idle resources in a pool to independent ready leaf tasks (0 conflicts)."""
-        doc = self.store.load()
-        snap = self.resource_snapshot(doc)
-        if resources is not None:
-            wanted = {r.strip() for r in resources if r.strip()}
-            snap_by_id = {x["resource_id"]: x for x in snap}
-            idle_slots: list[dict[str, Any]] = []
-            for rid in sorted(wanted):
-                s = snap_by_id.get(rid)
-                if s is None:
-                    idle_slots.append({"resource_id": rid, "group": group or "default", "effective_status": "idle"})
-                elif s["effective_status"] == "idle":
-                    idle_slots.append(s)
-        else:
-            idle_slots = [
-                s for s in snap
-                if s["effective_status"] == "idle" and (not group or s["group"] == group)
-            ]
-
-        busy_node_ids = {
-            n.id for n in doc.nodes.values()
-            if any(h.status in ("running", "waiting") for h in n.async_handles)
-        }
-        prio_ord = {p: i for i, p in enumerate(VALID_PRIORITIES)}
-        ready_leaves = [
-            n for n in sorted(doc.nodes.values(), key=lambda x: (prio_ord.get(x.priority, 9), x.id))
-            if self.is_ready(doc, n) and not self.children_of(doc, n.id) and n.id not in busy_node_ids
-        ]
-        if group:
-            g_low = group.lower()
-            group_matched = [
-                n for n in ready_leaves
-                if any(t.lower() in (g_low, f"pool:{g_low}", f"group:{g_low}") for t in n.tags)
-                or g_low in n.title.lower()
-            ]
-            if group_matched:
-                ready_leaves = group_matched
-
-        assignments: list[dict[str, Any]] = []
-        used_excl: set[str] = set()
-        slot_idx = 0
-        for n in ready_leaves:
-            if slot_idx >= len(idle_slots):
-                break
-            excl_tags = {t for t in n.tags if t.startswith("exclusive:")}
-            if excl_tags & used_excl:
-                continue
-            slot = idle_slots[slot_idx]
-            slot_idx += 1
-            used_excl.update(excl_tags)
-            assignments.append({
-                "resource_id": slot["resource_id"],
-                "group": slot.get("group", "default"),
-                "node_id": n.id,
-                "priority": n.priority,
-                "title": n.title,
-            })
-        return {
-            "group": group or "all",
-            "idle_resources": [s["resource_id"] for s in idle_slots],
-            "ready_leaf_count": len(ready_leaves),
-            "assignments": assignments,
-        }
-
-    # --- Mechanical Self-Audit Cadence & Per-Dimension Gate ----------------
-
-    def configure_audit(
-        self,
-        *,
-        name: str = "Periodic Self-Audit",
-        every_n_done: int = 5,
-        every_hours: float = 12.0,
-        dimensions: list[str] | None = None,
-        required_command: str = "",
-        enabled: bool = True,
-    ) -> AuditPolicy:
-        doc = self.store.load()
-        dims = [d.strip() for d in (dimensions or []) if d.strip()]
-        if enabled and not dims:
-            raise ValueError("Enabled audit policy must specify at least one checklist dimension.")
-        policy = AuditPolicy(
-            name=name.strip() or "Periodic Self-Audit",
-            enabled=enabled,
-            every_n_done=max(1, int(every_n_done)),
-            every_hours=max(0.5, float(every_hours)),
-            dimensions=dims,
-            required_command=required_command.strip(),
-        )
-        doc.audit_policy = policy
-        self.store.save(doc, event={"type": "audit_configure", "every_n_done": policy.every_n_done, "every_hours": policy.every_hours, "dims": len(dims)})
-        return policy
-
-    def audit_status(self, doc: TreeDoc | None = None, *, now_utc: dt.datetime | None = None) -> dict[str, Any]:
-        d = doc or self.store.load()
-        pol = d.audit_policy
-        if not pol or not pol.enabled:
-            return {"enabled": False, "overdue": False, "reasons": [], "history_count": len(d.audit_history)}
-        done_now = sum(1 for n in d.nodes.values() if n.status == "done" and "self-audit" not in n.tags)
-        last = d.audit_history[-1] if d.audit_history else None
-        tasks_since = done_now - (last.done_count_at_audit if last else 0)
-        now_dt = now_utc or dt.datetime.now(dt.timezone.utc)
-        last_dt = _parse_utc(last.completed_at) if last else None
-        hours_since = round((now_dt - last_dt).total_seconds() / 3600.0, 2) if last_dt else None
-        reasons: list[str] = []
-        if tasks_since >= pol.every_n_done:
-            reasons.append(f"{tasks_since}/{pol.every_n_done} tasks completed since last audit")
-        if hours_since is not None and hours_since >= pol.every_hours:
-            reasons.append(f"{hours_since:.1f}h >= {pol.every_hours:.1f}h cadence")
-        open_audit = next(
-            (n.id for n in d.nodes.values() if "self-audit" in n.tags and n.status not in TERMINAL_STATUSES),
-            None,
-        )
-        return {
-            "enabled": True,
-            "name": pol.name,
-            "every_n_done": pol.every_n_done,
-            "every_hours": pol.every_hours,
-            "dimensions": list(pol.dimensions),
-            "required_command": pol.required_command,
-            "tasks_since_last": max(0, tasks_since),
-            "hours_since_last": hours_since,
-            "overdue": bool(reasons),
-            "reasons": reasons,
-            "open_audit_node_id": open_audit,
-            "last_audit": {
-                "audit_id": last.audit_id,
-                "completed_at": last.completed_at,
-                "verdict": last.verdict,
-                "report_path": last.report_path,
-                "summary": last.summary,
-                "checked_dims": len(last.checks),
-            } if last else None,
-            "history_count": len(d.audit_history),
-        }
-
-    def spawn_audit(self, *, parent_id: str | None = None, reason: str = "") -> TaskNode:
-        """Create & focus-push a P0 self-audit node pre-populated with all policy dimensions."""
-        doc = self.store.load()
-        pol = doc.audit_policy
-        if not pol or not pol.dimensions:
-            raise ValueError("No audit_policy configured. Run `tt audit configure` first.")
-        st = self.audit_status(doc)
-        if st.get("open_audit_node_id"):
-            oid = str(st["open_audit_node_id"])
-            return self.push_focus(oid, reason=reason or "Resume open self-audit")
-        title = f"[SELF-AUDIT #{doc.next_audit_seq}] {pol.name}"
-        why = reason or (", ".join(st["reasons"]) if st["reasons"] else "Manual / scheduled self-audit")
-        summary = f"Triggered: {why}" + (f" | Required command: `{pol.required_command}`" if pol.required_command else "")
-        node = self.add_node(
-            title,
-            parent_id=parent_id,
-            priority="P0",
-            owner="agent",
-            summary=summary,
-            acceptance_criteria=list(pol.dimensions),
-            tags=["self-audit"],
-        )
-        return self.push_focus(
-            node.id,
-            reason=f"Self-audit gate: {why}",
-            checkpoint_summary=f"Preempted for {title}",
-            checkpoint_next="Resume immediately after `tt audit complete` + `tt pop`",
-        )
-
-    def complete_audit(
-        self,
-        node_id: str,
-        *,
-        checks: dict[str, dict[str, str]],
-        report_path: str = "",
-        summary: str = "",
-        verdict: str = "PASS",
-    ) -> AuditRecord:
-        """Hard-validate every audit dimension before recording audit completion & closing the node."""
-        doc = self.store.load()
-        node = self._require(doc, node_id)
-        pol = doc.audit_policy
-        required_dims = list(pol.dimensions) if (pol and pol.dimensions) else list(node.acceptance_criteria)
-        if not required_dims:
-            raise ValueError("No required audit dimensions found on policy or node.")
-        missing = [dim for dim in required_dims if dim not in checks]
-        if missing:
-            raise ValueError(f"Self-audit incomplete! Missing {len(missing)} dimension(s): {missing}")
-        norm_checks: dict[str, dict[str, str]] = {}
-        for dim in required_dims:
-            entry = checks[dim] or {}
-            st = str(entry.get("status", "")).strip().lower()
-            finding = str(entry.get("finding", "")).strip()
-            if st not in VALID_AUDIT_ITEM_STATUSES:
-                raise ValueError(f"Invalid status {st!r} for dimension {dim!r}; expected {VALID_AUDIT_ITEM_STATUSES}")
-            if not finding:
-                raise ValueError(f"Dimension {dim!r} must include a non-empty finding/evidence.")
-            norm_checks[dim] = {"status": st, "finding": finding}
-        done_now = sum(1 for n in doc.nodes.values() if n.status == "done" and "self-audit" not in n.tags)
-        aid = f"A-{doc.next_audit_seq}"
-        doc.next_audit_seq += 1
-        rec = AuditRecord(
-            audit_id=aid,
-            node_id=node_id,
-            done_count_at_audit=done_now,
-            verdict=verdict.strip().upper() or "PASS",
-            report_path=report_path.strip(),
-            summary=summary.strip() or f"{len(norm_checks)}/{len(required_dims)} dimensions verified",
-            checks=norm_checks,
-        )
-        doc.audit_history.append(rec)
-        node.evidence.append(EvidenceItem(note=f"[{aid} {rec.verdict}] {rec.summary}", ref=rec.report_path))
-        node.status = "done"
-        node.blocked_reason = ""
-        node.updated_at = utc_now()
-        self.store.save(doc, event={"type": "audit_complete", "audit_id": aid, "node_id": node_id, "verdict": rec.verdict, "dims": len(norm_checks)})
-        return rec
 
     # --- Human Inbox (asynchronous human -> agent steering) ----------------
 
@@ -621,7 +411,6 @@ class TaskTreeEngine:
     # --- Compaction-Proof Resume Packet & Views ----------------------------
 
     def build_resume_packet(self) -> dict[str, Any]:
-        """Return bounded, structured state needed to survive context compaction cleanly."""
         doc = self.store.load()
         active_id = doc.active_node_id
         active_node = doc.nodes.get(active_id) if active_id else None
@@ -642,33 +431,18 @@ class TaskTreeEngine:
                 "next_action": n.checkpoint.next_action if n.checkpoint else "",
                 "reason": frame.reason,
             })
-        handles: list[dict[str, Any]] = []
-        for n in doc.nodes.values():
-            for h in n.async_handles:
-                if h.status in ("running", "waiting"):
-                    handles.append({
-                        "node_id": n.id,
-                        "node_title": n.title,
-                        "handle_id": h.handle_id,
-                        "kind": h.kind,
-                        "label": h.label,
-                        "status": h.status,
-                        "ref": h.ref,
-                        "resource": h.resource,
-                    })
+        handles = [
+            {"node_id": n.id, "node_title": n.title, "handle_id": h.handle_id, "kind": h.kind, "label": h.label, "status": h.status, "ref": h.ref}
+            for n in doc.nodes.values()
+            for h in n.async_handles
+            if h.status in ("running", "waiting")
+        ]
         unread = [
             {"note_id": x.note_id, "node_id": x.node_id, "author": x.author, "action": x.action, "text": x.text, "created_at": x.created_at}
             for x in doc.human_inbox if not x.acked
         ]
-        ready = [
-            {"id": n.id, "title": n.title, "priority": n.priority, "parent_id": n.parent_id}
-            for n in sorted(doc.nodes.values(), key=lambda x: (VALID_PRIORITIES.index(x.priority), x.id))
-            if self.is_ready(doc, n) and not self.children_of(doc, n.id)
-        ][:8]
+        ready = self.ready_batch(limit=8)
         counts = {s: sum(1 for n in doc.nodes.values() if n.status == s) for s in VALID_STATUSES}
-        resources = self.resource_snapshot(doc)
-        parallel_plan = self.plan_parallel_dispatch()
-        audit = self.audit_status(doc)
         return {
             "project": doc.project,
             "updated_at": doc.updated_at,
@@ -679,13 +453,11 @@ class TaskTreeEngine:
             "running_handles": handles,
             "unread_human_notes": unread,
             "ready_queue": ready,
-            "resources": resources,
-            "parallel_dispatch": parallel_plan,
-            "audit": audit,
+            "extensions": dict(doc.extensions),
         }
 
     def render_resume_markdown(self) -> str:
-        """Compact (<650 tokens) prompt-ready recovery summary after context compaction."""
+        """Compact (<600 tokens) prompt-ready recovery summary after context compaction."""
         p = self.build_resume_packet()
         lines = [f"# Task-Tree Resume: {p['project']} (updated {p['updated_at']})"]
         c = p["counts"]
@@ -697,18 +469,6 @@ class TaskTreeEngine:
             lines.append("\n## Unread Human Inbox (Read First!)")
             for n in p["unread_human_notes"]:
                 lines.append(f"- [{n['note_id']}] ({n['action']}) on `{n['node_id'] or 'ROOT'}`: {n['text']}")
-        audit = p.get("audit") or {}
-        if audit.get("enabled"):
-            if audit.get("overdue"):
-                why = "; ".join(audit.get("reasons") or [])
-                lines.append(f"\n## ⚠️ SELF-AUDIT OVERDUE ({audit.get('name')})")
-                lines.append(f"- Reason: {why}. Run `tt audit spawn` to push a P0 checklist node before starting new work!")
-            else:
-                last = audit.get("last_audit") or {}
-                lines.append(
-                    f"- Self-Audit Cadence: {audit.get('tasks_since_last', 0)}/{audit.get('every_n_done')} tasks"
-                    + (f" | last={last.get('audit_id')} {last.get('verdict')} ({last.get('completed_at')})" if last else " | none recorded yet")
-                )
         if p["active"]:
             chain = " -> ".join(f"{x['id']} {x['title']}" for x in p["active_lineage"])
             lines.append(f"\n## Active Focus\n- Lineage: {chain}")
@@ -726,20 +486,9 @@ class TaskTreeEngine:
         if p["running_handles"]:
             lines.append("\n## Running Async Handles")
             for h in p["running_handles"]:
-                res_s = f" @{h['resource']}" if h.get("resource") else ""
-                lines.append(f"- `{h['handle_id']}` [{h['kind']}:{h['status']}{res_s}] on `{h['node_id']}` — {h['label']} ({h['ref']})")
-        excl = [r for r in p.get("resources") or [] if r["effective_status"] == "excluded"]
-        if excl:
-            lines.append("\n## Excluded Resources (NEVER TOUCH)")
-            for r in excl:
-                lines.append(f"- `{r['resource_id']}` [{r['group']}]: {r['note'] or 'excluded'}")
-        assigns = (p.get("parallel_dispatch") or {}).get("assignments") or []
-        if len(assigns) >= 2:
-            lines.append(f"\n## Parallel Dispatch Ready ({len(assigns)} idle slots)")
-            for a in assigns:
-                lines.append(f"- `{a['resource_id']}` [{a['group']}] <- [{a['priority']}] `{a['node_id']}` {a['title']}")
+                lines.append(f"- `{h['handle_id']}` [{h['kind']}:{h['status']}] on `{h['node_id']}` — {h['label']} ({h['ref']})")
         if p["ready_queue"]:
-            lines.append("\n## Top Ready Leaf Tasks")
+            lines.append("\n## Ready Independent Leaf Tasks")
             for r in p["ready_queue"][:5]:
                 lines.append(f"- [{r['priority']}] `{r['id']}` {r['title']}")
         return "\n".join(lines)

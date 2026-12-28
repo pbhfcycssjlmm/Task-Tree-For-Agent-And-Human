@@ -13,15 +13,14 @@ from .store import TreeStore
 TOOLS = [
     {"name": "tt_resume", "description": "Compaction-proof resume packet: active lineage, preempted focus stack, running handles, and unread Human Inbox.", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "tt_tree", "description": "Render current hierarchical task tree with statuses and rollup progress.", "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "tt_add", "description": "Add a task node to the tree.", "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}, "parent_id": {"type": "string"}, "priority": {"type": "string"}, "summary": {"type": "string"}, "acceptance_criteria": {"type": "array", "items": {"type": "string"}}}, "required": ["title"]}},
+    {"name": "tt_ready", "description": "Return up to N mutually independent ready leaf tasks (respecting depends_on, active handles, and exclusive:<group> tags).", "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer"}, "tag": {"type": "string"}}}},
+    {"name": "tt_add", "description": "Add a task node to the tree (optionally with structured checklist items or metadata).", "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}, "parent_id": {"type": "string"}, "priority": {"type": "string"}, "summary": {"type": "string"}, "acceptance_criteria": {"type": "array", "items": {"type": "string"}}, "checklist": {"type": "array", "items": {"type": "string"}}}, "required": ["title"]}},
+    {"name": "tt_check", "description": "Update a structured checklist item on a task node.", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}, "item_key": {"type": "string"}, "status": {"type": "string"}, "note": {"type": "string"}}, "required": ["node_id", "item_key", "status"]}},
     {"name": "tt_push", "description": "Preempt active task (saving checkpoint) and push an urgent/new topic onto the Focus Stack.", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}, "reason": {"type": "string"}, "checkpoint_summary": {"type": "string"}, "checkpoint_next": {"type": "string"}}, "required": ["node_id"]}},
     {"name": "tt_pop", "description": "Pop top of Focus Stack and resume the previously preempted task.", "inputSchema": {"type": "object", "properties": {"note": {"type": "string"}}}},
     {"name": "tt_checkpoint", "description": "Save a recovery checkpoint snapshot on a task node.", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}, "summary": {"type": "string"}, "next_action": {"type": "string"}}, "required": ["node_id", "summary"]}},
-    {"name": "tt_done", "description": "Complete a node with verifiable evidence (enforces completion gate if acceptance_criteria exist).", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}, "evidence": {"type": "string"}, "ref": {"type": "string"}}, "required": ["node_id"]}},
+    {"name": "tt_done", "description": "Complete a node with verifiable evidence (enforces checklist & completion criteria gates).", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}, "evidence": {"type": "string"}, "ref": {"type": "string"}}, "required": ["node_id"]}},
     {"name": "tt_inbox_ack", "description": "Acknowledge a human note from the Human Inbox after acting on it.", "inputSchema": {"type": "object", "properties": {"note_id": {"type": "string"}}, "required": ["note_id"]}},
-    {"name": "tt_dispatch", "description": "Plan conflict-free parallel task assignments across idle resources in a pool.", "inputSchema": {"type": "object", "properties": {"group": {"type": "string"}, "resources": {"type": "array", "items": {"type": "string"}}}}},
-    {"name": "tt_audit_status", "description": "Check self-audit cadence status, overdue reasons, and required checklist dimensions.", "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "tt_audit_spawn", "description": "Create and focus-push a P0 self-audit checklist node.", "inputSchema": {"type": "object", "properties": {"parent_id": {"type": "string"}, "reason": {"type": "string"}}}},
 ]
 
 
@@ -44,9 +43,14 @@ def handle_rpc(store: TreeStore, req: dict[str, Any]) -> dict[str, Any] | None:
                 out = eng.render_resume_markdown()
             elif name == "tt_tree":
                 out = eng.render_ascii_tree()
+            elif name == "tt_ready":
+                out = json.dumps(eng.ready_batch(limit=int(args.get("limit") or 5), tag=args.get("tag")), indent=2, ensure_ascii=False)
             elif name == "tt_add":
-                n = eng.add_node(args["title"], parent_id=args.get("parent_id"), priority=args.get("priority", "P1"), summary=args.get("summary", ""), acceptance_criteria=args.get("acceptance_criteria"))
+                n = eng.add_node(args["title"], parent_id=args.get("parent_id"), priority=args.get("priority", "P1"), summary=args.get("summary", ""), acceptance_criteria=args.get("acceptance_criteria"), checklist=args.get("checklist"))
                 out = json.dumps(n.to_dict(), ensure_ascii=False)
+            elif name == "tt_check":
+                it = eng.update_check_item(args["node_id"], args["item_key"], status=args["status"], note=args.get("note", ""))
+                out = f"CHECK_UPDATED: {args['node_id']}.{it.key}={it.status}"
             elif name == "tt_push":
                 n = eng.push_focus(args["node_id"], reason=args.get("reason", ""), checkpoint_summary=args.get("checkpoint_summary", ""), checkpoint_next=args.get("checkpoint_next", ""))
                 out = f"PUSHED_FOCUS: {n.id} ({n.title})"
@@ -62,13 +66,6 @@ def handle_rpc(store: TreeStore, req: dict[str, Any]) -> dict[str, Any] | None:
             elif name == "tt_inbox_ack":
                 n = eng.ack_human_note(args["note_id"])
                 out = f"ACKED_NOTE: {n.note_id}"
-            elif name == "tt_dispatch":
-                out = json.dumps(eng.plan_parallel_dispatch(group=args.get("group"), resources=args.get("resources")), indent=2, ensure_ascii=False)
-            elif name == "tt_audit_status":
-                out = json.dumps(eng.audit_status(), indent=2, ensure_ascii=False)
-            elif name == "tt_audit_spawn":
-                n = eng.spawn_audit(parent_id=args.get("parent_id"), reason=args.get("reason", ""))
-                out = f"SPAWNED_AUDIT: {n.id} ({n.title})"
             else:
                 return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}
             return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": out}]}}

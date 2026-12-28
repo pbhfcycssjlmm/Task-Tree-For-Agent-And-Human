@@ -32,14 +32,10 @@ Whenever an experiment or change causes an unexpected regression (`> 3%` drop) w
   - `Verify single-variable A/B (diff_count == 1) before concluding`
 - Push focus to the bisect node, resolve the true root cause, attach evidence, then `tt pop`.
 
-## 4. Parallel Multi-Machine Dispatch & Resource Exclusion Guards
-- Register execution slots via `tt resource set <id> --group <pool> --status idle|excluded|maintenance`.
-- Always bind running remote jobs to their slot via `tt handle <node_id> --handle-id <id> --label "..." --resource <slot>` so `Task-Tree` **hard-blocks** accidental double-booking or touching `excluded` colleague machines.
-- When `>= 2` machines in a pool are idle, run `tt dispatch --group <pool>` to pair independent ready leaf tasks 1-to-1 across available slots and launch them in parallel.
+## 4. Generic Extension Interfaces (Keep Domain Logic Outside Core)
+- **Parallel Ready Tasks**: External schedulers/fleet scripts query `tt ready --limit N [--tag <pool>] --json` to get up to `N` mutually independent ready leaf tasks (respecting `depends_on`, active handles, and `exclusive:<group>` tags).
+- **Structured Checklist Gates**: External review/audit protocols attach items via `tt add ... --check-item "k=label"` and verify them via `tt check <id> <k> --status pass --note "..."`; `tt done` hard-blocks until every checklist item has a non-pending status and evidence note.
+- **Custom Panels & Hooks**: Private workspace scripts publish read-only status cards to the Live UI via `tt ext <namespace> --json ...` and inject alerts via `tt hook-emit --extra-context-cmd "<script>"`.
 
-## 5. Mechanical Periodic Self-Audit Gate
-- Configure recurring audit cadence & checklist dimensions once via `tt audit configure --every-n-done N --every-hours H --dim "..."`.
-- Whenever `tt resume` (or an automatic `PreInvocation` hook) raises `⚠️ SELF-AUDIT OVERDUE`, immediately run `tt audit spawn`, verify every dimension empirically, and close via `tt audit complete <node_id> --checks-json <file> --report <path>` (hard-blocks if any dimension is missing or lacks evidence), then `tt pop`.
-
-## 6. Keep Human Visibility Zero-Friction
-- After major milestones, run `tt export-html -o <snapshot.html>` or keep `tt serve --port 8787` running so the human can inspect live progress, parallel slots, audit trail, and leave async notes without interrupting the agent.
+## 5. Keep Human Visibility Zero-Friction
+- After major milestones, run `tt export-html -o <snapshot.html>` or keep `tt serve --port 8787` running so the human can inspect live progress and leave async notes without interrupting the agent.

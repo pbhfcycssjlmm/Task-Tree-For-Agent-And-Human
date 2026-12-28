@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
 
 from .beads_adapter import export_beads_jsonl, import_beads_jsonl
@@ -33,8 +32,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--owner", default="agent", choices=["agent", "human", "shared"])
     p.add_argument("--summary", default="")
     p.add_argument("--criteria", action="append", default=[])
+    p.add_argument("--check-item", action="append", default=[], help="Structured checklist item 'key=label' or 'label' (repeatable)")
     p.add_argument("--depends-on", action="append", default=[])
     p.add_argument("--tag", action="append", default=[])
+    p.add_argument("--meta", action="append", default=[], help="Generic metadata key=value (repeatable)")
+
+    p = sub.add_parser("check", help="Update a structured checklist item on a node")
+    p.add_argument("node_id")
+    p.add_argument("item_key")
+    p.add_argument("--status", required=True, choices=["pending", "pass", "fixed", "deferred", "fail"])
+    p.add_argument("--note", default="")
+
+    p = sub.add_parser("ready", help="List mutually independent ready leaf tasks for external parallel execution")
+    p.add_argument("--limit", type=int, default=5)
+    p.add_argument("--tag", default=None)
+    p.add_argument("--json", action="store_true", dest="as_json")
 
     p = sub.add_parser("push", help="Preempt current focus (saving checkpoint) and focus node")
     p.add_argument("node_id")
@@ -50,7 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--summary", required=True)
     p.add_argument("--next", dest="next_action", default="")
 
-    p = sub.add_parser("done", help="Mark node complete (requires --evidence if criteria exist)")
+    p = sub.add_parser("done", help="Mark node complete (enforces checklist & acceptance criteria gates)")
     p.add_argument("node_id")
     p.add_argument("--evidence", default="")
     p.add_argument("--ref", default="")
@@ -69,44 +81,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--label", required=True)
     p.add_argument("--status", default="running")
     p.add_argument("--ref", default="")
-    p.add_argument("--resource", default="", help="Optional execution slot/machine id (enforces conflict & exclusion guards)")
 
-    p = sub.add_parser("resource", help="Manage parallel execution slots (idle/excluded/maintenance)")
-    rsub = p.add_subparsers(dest="res_cmd", required=True)
-    rs = rsub.add_parser("set", help="Register or update a resource slot")
-    rs.add_argument("resource_id")
-    rs.add_argument("--group", default="default")
-    rs.add_argument("--status", default="idle", choices=["idle", "excluded", "maintenance"])
-    rs.add_argument("--note", default="")
-    rsub.add_parser("list", help="Show live resource pool and active leases")
-
-    p = sub.add_parser("dispatch", help="Plan conflict-free parallel task assignments across idle resources")
-    p.add_argument("--group", default=None)
-    p.add_argument("--resources", default="", help="Comma-separated idle resource IDs")
-    p.add_argument("--json", action="store_true", dest="as_json")
-
-    p = sub.add_parser("audit", help="Configure, check, spawn, or complete periodic self-audit gates")
-    asub = p.add_subparsers(dest="audit_cmd", required=True)
-    ac = asub.add_parser("configure", help="Configure recurring self-audit cadence & dimensions")
-    ac.add_argument("--name", default="Periodic Self-Audit")
-    ac.add_argument("--every-n-done", type=int, default=5)
-    ac.add_argument("--every-hours", type=float, default=12.0)
-    ac.add_argument("--dim", action="append", default=[], help="Required checklist dimension (repeatable)")
-    ac.add_argument("--required-command", default="")
-    ac.add_argument("--disable", action="store_true")
-    asub.add_parser("status", help="Show self-audit cadence status & overdue alert")
-    asp = asub.add_parser("spawn", help="Create & focus-push a P0 self-audit checklist node")
-    asp.add_argument("--parent", default=None)
-    asp.add_argument("--reason", default="")
-    acp = asub.add_parser("complete", help="Close self-audit node after validating EVERY required dimension")
-    acp.add_argument("node_id")
-    acp.add_argument("--checks-json", required=True, help="JSON object or path to JSON file mapping dim -> {status, finding}")
-    acp.add_argument("--report", default="")
-    acp.add_argument("--summary", default="")
-    acp.add_argument("--verdict", default="PASS")
-
-    p = sub.add_parser("hook-emit", help="Run as an Antigravity hooks.json command adapter (reads stdin JSON)")
-    p.add_argument("--event", default="", choices=["", "SessionStart", "PreInvocation", "PreToolUse"])
+    p = sub.add_parser("ext", help="Set/delete a namespaced extension payload rendered in the Live UI")
+    p.add_argument("key", help="Extension namespace key")
+    p.add_argument("--json", dest="payload_json", default="", help="JSON object or file path (empty with --delete removes it)")
+    p.add_argument("--delete", action="store_true")
 
     p = sub.add_parser("inbox", help="Add or acknowledge Human Inbox notes")
     p.add_argument("--node", default="")
@@ -132,9 +111,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("beads-export", help="Export to steveyegge/beads .beads/issues.jsonl")
     p.add_argument("jsonl")
 
+    p = sub.add_parser("hook-emit", help="Run as a generic agent lifecycle hook adapter (SessionStart / PreInvocation)")
+    p.add_argument("--event", default="", choices=["", "SessionStart", "PreInvocation"])
+    p.add_argument("--extra-context-cmd", default="", help="Optional workspace extension command whose stdout is appended to injected context")
+
     sub.add_parser("mcp", help="Run stdio JSON-RPC 2.0 MCP server")
     return ap
-
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
@@ -145,8 +127,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     eng = TaskTreeEngine(store)
     if args.cmd == "add":
-        n = eng.add_node(args.title, parent_id=args.parent, node_id=args.node_id, priority=args.priority, owner=args.owner, summary=args.summary, acceptance_criteria=args.criteria, depends_on=args.depends_on, tags=args.tag)
+        meta = dict(x.split("=", 1) for x in args.meta if "=" in x)
+        n = eng.add_node(
+            args.title, parent_id=args.parent, node_id=args.node_id, priority=args.priority,
+            owner=args.owner, summary=args.summary, acceptance_criteria=args.criteria,
+            checklist=args.check_item, depends_on=args.depends_on, tags=args.tag, metadata=meta,
+        )
         print(f"Added {n.id}: {n.title}")
+    elif args.cmd == "check":
+        it = eng.update_check_item(args.node_id, args.item_key, status=args.status, note=args.note)
+        print(f"Checked {args.node_id}.{it.key} -> {it.status}")
+    elif args.cmd == "ready":
+        items = eng.ready_batch(limit=args.limit, tag=args.tag)
+        if args.as_json:
+            print(json.dumps(items, indent=2, ensure_ascii=False))
+        else:
+            for it in items:
+                print(f"- [{it['priority']}] {it['id']} {it['title']} tags={it['tags']}")
     elif args.cmd == "push":
         n = eng.push_focus(args.node_id, reason=args.reason, checkpoint_summary=args.checkpoint, checkpoint_next=args.next_action)
         print(f"Focus -> {n.id}: {n.title}")
@@ -163,38 +160,16 @@ def main(argv: list[str] | None = None) -> int:
         eng.update_node(args.node_id, status=args.status, priority=args.priority, blocked_reason=args.blocked_reason)
         print(f"Updated {args.node_id}")
     elif args.cmd == "handle":
-        eng.upsert_handle(args.node_id, args.handle_id, args.kind, args.label, status=args.status, ref=args.ref, resource=args.resource)
+        eng.upsert_handle(args.node_id, args.handle_id, args.kind, args.label, status=args.status, ref=args.ref)
         print(f"Updated handle {args.handle_id} on {args.node_id}")
-    elif args.cmd == "resource":
-        if args.res_cmd == "set":
-            s = eng.set_resource(args.resource_id, group=args.group, status=args.status, note=args.note)
-            print(f"Resource {s.resource_id} [{s.group}] -> {s.status}")
+    elif args.cmd == "ext":
+        if args.delete:
+            eng.set_extension(args.key, None)
+            print(f"Removed extension {args.key}")
         else:
-            print(json.dumps(eng.resource_snapshot(), indent=2, ensure_ascii=False))
-    elif args.cmd == "dispatch":
-        res_list = [x.strip() for x in args.resources.split(",") if x.strip()] if args.resources else None
-        plan = eng.plan_parallel_dispatch(group=args.group, resources=res_list)
-        if args.as_json:
-            print(json.dumps(plan, indent=2, ensure_ascii=False))
-        else:
-            print(f"Parallel Dispatch Plan (group={plan['group']}, idle={len(plan['idle_resources'])}, ready_leaves={plan['ready_leaf_count']}):")
-            for a in plan["assignments"]:
-                print(f"  - {a['resource_id']} [{a['group']}] <- [{a['priority']}] {a['node_id']} {a['title']}")
-    elif args.cmd == "audit":
-        if args.audit_cmd == "configure":
-            pol = eng.configure_audit(name=args.name, every_n_done=args.every_n_done, every_hours=args.every_hours, dimensions=args.dim, required_command=args.required_command, enabled=not args.disable)
-            print(f"Configured audit policy: {pol.name} (every {pol.every_n_done} tasks / {pol.every_hours}h, {len(pol.dimensions)} dims)")
-        elif args.audit_cmd == "status":
-            print(json.dumps(eng.audit_status(), indent=2, ensure_ascii=False))
-        elif args.audit_cmd == "spawn":
-            n = eng.spawn_audit(parent_id=args.parent, reason=args.reason)
-            print(f"Spawned & focused self-audit -> {n.id}: {n.title}")
-        elif args.audit_cmd == "complete":
-            raw_c = Path(args.checks_json).read_text(encoding="utf-8") if Path(args.checks_json).exists() else args.checks_json
-            rec = eng.complete_audit(args.node_id, checks=json.loads(raw_c), report_path=args.report, summary=args.summary, verdict=args.verdict)
-            print(f"Completed self-audit {rec.audit_id} on {args.node_id} ({rec.verdict}, {len(rec.checks)} dims)")
-    elif args.cmd == "hook-emit":
-        return run_hook_cli(store, args.event)
+            raw = Path(args.payload_json).read_text(encoding="utf-8") if Path(args.payload_json).exists() else args.payload_json
+            eng.set_extension(args.key, json.loads(raw))
+            print(f"Updated extension {args.key}")
     elif args.cmd == "inbox":
         if args.ack:
             eng.ack_human_note(args.ack)
@@ -215,6 +190,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Imported {import_beads_jsonl(store, args.jsonl)} issues from {args.jsonl}")
     elif args.cmd == "beads-export":
         print(f"Exported {export_beads_jsonl(store, args.jsonl)} nodes to {args.jsonl}")
+    elif args.cmd == "hook-emit":
+        return run_hook_cli(store, args.event, extra_context_cmd=args.extra_context_cmd)
     elif args.cmd == "mcp":
         serve_stdio(store)
     return 0
