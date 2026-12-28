@@ -167,7 +167,7 @@
           : '<div class="stack-meta">尚无已归档自审记录</div>';
         auditEl.innerHTML = `<div class="audit-banner ${cls}">${banner}</div>${lastHtml}` +
           `<div class="stack-meta" style="margin-top:4px">强制核验维度（共 ${(audit.dimensions || []).length} 项）:</div>` +
-          `<ol class="audit-dims">${(audit.dimensions || []).map(d => `<li>${esc(d)}</li>`).join('')}</ol>`;
+          `<ol class="audit-dims">${(audit.dimensions || []).map(d => `<li>${esc(String(d).replace(/^\d+[\.、\)]\s*/, ''))}</li>`).join('')}</ol>`;
       }
     }
 
