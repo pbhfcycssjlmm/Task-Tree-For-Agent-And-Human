@@ -844,6 +844,7 @@ class TaskTreeEngine:
         max_handle_age_hours: float | None = None,
         orphan_minutes: float = 30.0,
         default_lease_minutes: float = 45.0,
+        rearm_grace_minutes: float = 2.0,
         check_pids: bool = True,
     ) -> dict[str, Any]:
         """Mechanically inspect tree consistency, focus stack hygiene, OS/lease handle liveness & inbox."""
@@ -886,7 +887,17 @@ class TaskTreeEngine:
                 if dep not in doc.nodes:
                     add_issue("error", "DANGLING_DEPENDENCY", n.id, f"Node {n.id} depends on missing node {dep}.")
             live_running_handles = 0
+            unhealthy_running_handles = 0
+            recent_clean_done = False
             for h in n.async_handles:
+                if h.status == "done" and rearm_grace_minutes > 0:
+                    try:
+                        ht = dt.datetime.fromisoformat(h.updated_at.replace("Z", "+00:00"))
+                        done_age = max(0.0, (now - ht).total_seconds() / 60.0)
+                        if done_age <= rearm_grace_minutes:
+                            recent_clean_done = True
+                    except ValueError:
+                        pass
                 if h.status not in ("running", "waiting"):
                     continue
                 if n.status in TERMINAL_STATUSES:
@@ -944,6 +955,8 @@ class TaskTreeEngine:
                         pass
                 if is_live:
                     live_running_handles += 1
+                else:
+                    unhealthy_running_handles += 1
             if n.status == "in_progress" and n.id not in parent_ids:
                 if live_running_handles == 0:
                     age_min = None
@@ -952,6 +965,15 @@ class TaskTreeEngine:
                         age_min = max(0.0, (now - ut).total_seconds() / 60.0)
                     except ValueError:
                         age_min = None
+                    in_rearm_grace = (
+                        recent_clean_done
+                        and unhealthy_running_handles == 0
+                        and rearm_grace_minutes > 0
+                        and age_min is not None
+                        and age_min <= rearm_grace_minutes
+                    )
+                    if in_rearm_grace:
+                        continue
                     if age_min is not None and orphan_minutes >= 0 and age_min >= orphan_minutes:
                         add_issue(
                             "warning",
@@ -1023,8 +1045,9 @@ class TaskTreeEngine:
 
     @staticmethod
     def alert_fingerprint(text: str) -> str:
-        """Compute a stable 16-hex SHA-256 fingerprint (ignoring per-minute age ticks)."""
-        normalized = re.sub(r"\(\d+m\)", "(Nm)", text.strip())
+        """Compute a stable 16-hex SHA-256 fingerprint (ignoring PID & elapsed minute/hour ticks)."""
+        normalized = re.sub(r"\bpid=\d+\b", "pid=N", text.strip())
+        normalized = re.sub(r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?([mh])(?![A-Za-z0-9_])", r"N\1", normalized)
         return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
     def collect_watch_alerts(
@@ -1033,6 +1056,7 @@ class TaskTreeEngine:
         extra_alert_cmd: str = "",
         default_lease_minutes: float = 45.0,
         orphan_minutes: float = 30.0,
+        rearm_grace_minutes: float = 2.0,
         check_pids: bool = True,
     ) -> list[str]:
         """Collect concise domain-agnostic alerts (inbox, dead PID, stale/orphan, optional hook)."""
@@ -1045,6 +1069,7 @@ class TaskTreeEngine:
         health = self.audit_health(
             orphan_minutes=orphan_minutes,
             default_lease_minutes=default_lease_minutes,
+            rearm_grace_minutes=rearm_grace_minutes,
             check_pids=check_pids,
         )
         dead_pids = [it for it in health["issues"] if it.get("code") == "DEAD_PID_HANDLE"]
@@ -1100,6 +1125,7 @@ class TaskTreeEngine:
         ignore_fingerprint: str = "",
         default_lease_minutes: float = 45.0,
         orphan_minutes: float = 30.0,
+        rearm_grace_minutes: float = 2.0,
         check_pids: bool = True,
     ) -> dict[str, Any]:
         """Block at 0 LLM tokens until a new alert arrives or `max_seconds` expires (WATCH_REARM)."""
@@ -1123,6 +1149,7 @@ class TaskTreeEngine:
                     extra_alert_cmd=extra_alert_cmd,
                     default_lease_minutes=default_lease_minutes,
                     orphan_minutes=orphan_minutes,
+                    rearm_grace_minutes=rearm_grace_minutes,
                     check_pids=check_pids,
                 )
                 if alerts:

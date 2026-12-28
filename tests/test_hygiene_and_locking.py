@@ -471,6 +471,44 @@ class TestHygieneAndLocking(unittest.TestCase):
                  mock.patch.object(ctypes, "get_last_error", return_value=87, create=True):
                 self.assertFalse(TaskTreeEngine._is_pid_alive(12345))
 
+    def test_rearm_grace_suppresses_transient_clean_exit_without_weakening_dead_pid(self) -> None:
+        # 1. Cleanly exited handle (`status="done"`, updated just now) gets default 2m REARM grace
+        rearm_leaf = self.eng.add_node("Rearm Watcher", priority="P0")
+        self.eng.claim_node(rearm_leaf.id, "w-1", "watcher", "20m watcher", pid=os.getpid())
+        self.eng.upsert_handle(rearm_leaf.id, "w-1", "watcher", "20m watcher", status="done", ref="exit=0")
+        rep_grace = self.eng.audit_health(rearm_grace_minutes=2.0)
+        orphan_ids = {it["node_id"] for it in rep_grace["issues"] if it["code"] == "ORPHAN_ACTIVE_TASK"}
+        self.assertNotIn(rearm_leaf.id, orphan_ids)
+
+        # 2. Disabling grace (rearm_grace_minutes=0) or exceeding 2m window immediately flags orphan
+        rep_nograce = self.eng.audit_health(rearm_grace_minutes=0.0)
+        self.assertIn(rearm_leaf.id, {it["node_id"] for it in rep_nograce["issues"] if it["code"] == "ORPHAN_ACTIVE_TASK"})
+
+        # 3. Failed handle (`status="failed"`) NEVER gets REARM grace
+        failed_leaf = self.eng.add_node("Failed Watcher", priority="P0")
+        self.eng.claim_node(failed_leaf.id, "w-fail", "watcher", "crashed", pid=os.getpid())
+        self.eng.upsert_handle(failed_leaf.id, "w-fail", "watcher", "crashed", status="failed", ref="exit=1")
+        rep_fail = self.eng.audit_health(rearm_grace_minutes=2.0)
+        self.assertIn(failed_leaf.id, {it["node_id"] for it in rep_fail["issues"] if it["code"] == "ORPHAN_ACTIVE_TASK"})
+
+        # 4. Dead PID running handle is STILL caught immediately AND cascades ORPHAN_ACTIVE_TASK
+        #    even when a sibling handle on the same node exited cleanly 1s ago!
+        short = subprocess.Popen([sys.executable, "-c", "pass"])
+        short.wait(timeout=5)
+        dead_leaf = self.eng.add_node("Dead + Done Leaf", priority="P0")
+        self.eng.claim_node(dead_leaf.id, "h-dead", "experiment", "dead worker", pid=short.pid)
+        self.eng.upsert_handle(dead_leaf.id, "h-prev", "experiment", "prev ok", status="done", ref="exit=0")
+        rep_dead = self.eng.audit_health(rearm_grace_minutes=2.0)
+        self.assertIn(dead_leaf.id, {it["node_id"] for it in rep_dead["issues"] if it["code"] == "DEAD_PID_HANDLE"})
+        self.assertIn(dead_leaf.id, {it["node_id"] for it in rep_dead["issues"] if it["code"] == "ORPHAN_ACTIVE_TASK"})
+
+    def test_alert_fingerprint_normalizes_pid_and_decimal_hours_minutes(self) -> None:
+        a1 = "[Task-Tree Watch Alert]\n- DEAD_PID_HANDLE (1): T-33:w(pid=13717)\n- Cadence: 12.1h >= 12.0h (45m)"
+        a2 = "[Task-Tree Watch Alert]\n- DEAD_PID_HANDLE (1): T-33:w(pid=99881)\n- Cadence: 13.7h >= 12.0h (48.5m)"
+        a3 = "[Task-Tree Watch Alert]\n- DEAD_PID_HANDLE (1): T-34:w(pid=99881)\n- Cadence: 13.7h >= 12.0h (48.5m)"
+        self.assertEqual(TaskTreeEngine.alert_fingerprint(a1), TaskTreeEngine.alert_fingerprint(a2))
+        self.assertNotEqual(TaskTreeEngine.alert_fingerprint(a1), TaskTreeEngine.alert_fingerprint(a3))
+
 
 if __name__ == "__main__":
     unittest.main()
