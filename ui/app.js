@@ -9,17 +9,34 @@
   const QUEUED_STATUSES = new Set(['pending', 'paused']);
   const DONE_STATUSES = new Set(['done', 'cancelled']);
   const VALID_FILTERS = new Set(['active', 'queued', 'done', 'all']);
+  const VALID_TABS = new Set(['detail', 'inbox', 'telemetry']);
   const FILTER_STORAGE_KEY = 'tasktree.statusFilter.v1';
   const PRIO_ORD = { P0: 0, P1: 1, P2: 2, P3: 3 };
   const ST_ORD = { in_progress: 0, preempted: 1, blocked: 2, pending: 3, paused: 4, done: 5, cancelled: 6 };
+
+  const SVG_CHEV = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const SVG_LEAF = '<svg width="8" height="8" viewBox="0 0 8 8" fill="none" aria-hidden="true"><circle cx="4" cy="4" r="2" fill="currentColor"/></svg>';
+  const SVG_PLAY = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4.5 3L12.5 8L4.5 13V3Z" fill="currentColor"/></svg>';
+
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+  const safeDomId = s => String(s || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+
   function fmtLocalTime(iso) {
     if (!iso) return '';
     const d = new Date(iso);
     if (isNaN(d.getTime())) return String(iso);
     const pad = n => String(n).padStart(2, '0');
     const bj = new Date(d.getTime() + 8 * 3600 * 1000);
-    return `${bj.getUTCFullYear()}-${pad(bj.getUTCMonth() + 1)}-${pad(bj.getUTCDate())} ${pad(bj.getUTCHours())}:${pad(bj.getUTCMinutes())}:${pad(bj.getUTCSeconds())} 北京时间`;
+    return `${bj.getUTCFullYear()}-${pad(bj.getUTCMonth() + 1)}-${pad(bj.getUTCDate())} ${pad(bj.getUTCHours())}:${pad(bj.getUTCMinutes())}:${pad(bj.getUTCSeconds())}`;
+  }
+
+  function renderRef(ref) {
+    if (!ref) return '';
+    const s = String(ref);
+    if (/^https?:\/\//i.test(s)) {
+      return `<a class="ext-link" href="${esc(s)}" target="_blank" rel="noopener noreferrer">${esc(s)}</a>`;
+    }
+    return `<code class="ref-code">${esc(s)}</code>`;
   }
 
   const isStatic = Boolean(window.__TASKTREE_SNAPSHOT__);
@@ -39,6 +56,7 @@
   let payload = null;
   let lastRenderedSig = '';
   let selectedId = null;
+  let activeTab = 'detail';
   let statusFilter = loadSavedFilter();
   let searchQ = '';
   const collapsed = new Set();
@@ -81,7 +99,6 @@
         a.id.localeCompare(b.id, undefined, { numeric: true })
       );
   }
-
   function matchesFilter(n, flt) {
     return flt === 'all' || statusBucket(n.status) === flt;
   }
@@ -147,19 +164,86 @@
   function renderTopbar(tree, resume) {
     document.getElementById('proj-title').textContent = tree.project || 'Task-Tree';
     const mp = document.getElementById('mode-pill');
-    mp.textContent = isStatic ? 'STATIC SNAPSHOT' : 'LIVE · 2s REFRESH';
+    const mt = document.getElementById('mode-text');
+    if (mt) mt.textContent = isStatic ? 'STATIC SNAPSHOT' : 'LIVE · 2s';
     mp.className = 'mode-pill' + (isStatic ? ' static' : '');
     const tsEl = document.getElementById('updated-ts');
-    tsEl.textContent = '更新: ' + fmtLocalTime(tree.updated_at || '');
+    const tsFmt = fmtLocalTime(tree.updated_at || '');
+    tsEl.textContent = tsFmt ? tsFmt + ' UTC+8' : '';
     tsEl.title = 'UTC: ' + (tree.updated_at || '');
+
     const c = resume.counts || {};
     const tot = Object.keys(tree.nodes || {}).length;
     document.getElementById('top-stats').innerHTML =
-      `<span class="stat-chip">总计 <strong>${tot}</strong></span>` +
-      `<span class="stat-chip">进行中 <strong>${c.in_progress || 0}</strong></span>` +
-      `<span class="stat-chip">插队挂起 <strong>${c.preempted || 0}</strong></span>` +
-      `<span class="stat-chip">阻塞 <strong>${c.blocked || 0}</strong></span>` +
-      `<span class="stat-chip">已完成 <strong>${c.done || 0}</strong></span>`;
+      `<span class="stat-item">总计 <strong>${tot}</strong></span>` +
+      `<span class="stat-item"><span class="stat-dot s-active"></span>进行中 <strong>${c.in_progress || 0}</strong></span>` +
+      ((c.preempted || 0) > 0 ? `<span class="stat-item"><span class="stat-dot s-preempt"></span>挂起 <strong>${c.preempted}</strong></span>` : '') +
+      ((c.blocked || 0) > 0 ? `<span class="stat-item"><span class="stat-dot s-blocked"></span>阻塞 <strong>${c.blocked}</strong></span>` : '') +
+      `<span class="stat-item"><span class="stat-dot s-done"></span>已完成 <strong>${c.done || 0}</strong></span>`;
+  }
+
+  function renderRibbon(tree, resume) {
+    const active = resume.active || null;
+    const suspended = resume.suspended_stack || [];
+    const focusValEl = document.getElementById('ribbon-focus-val');
+    const stackBadgeEl = document.getElementById('ribbon-stack-badge');
+    const popBtn = document.getElementById('btn-pop-focus');
+
+    if (active) {
+      focusValEl.textContent = `${active.id} · ${active.title}`;
+      focusValEl.title = `${active.id} ${active.title}`;
+    } else {
+      focusValEl.textContent = '当前无活跃焦点';
+      focusValEl.title = '';
+    }
+    if (suspended.length > 0) {
+      stackBadgeEl.hidden = false;
+      stackBadgeEl.textContent = `挂起 ${suspended.length}`;
+    } else {
+      stackBadgeEl.hidden = true;
+    }
+    if (popBtn) {
+      popBtn.style.display = (!isStatic && (active || suspended.length > 0)) ? '' : 'none';
+    }
+
+    const handles = resume.running_handles || [];
+    document.getElementById('handles-cnt').textContent = String(handles.length);
+    const hDot = document.getElementById('ribbon-handles-dot');
+    if (hDot) hDot.className = 'ribbon-dot ' + (handles.length > 0 ? 'tone-ok' : '');
+    const hValEl = document.getElementById('ribbon-handles-val');
+    if (handles.length > 0) {
+      const byKind = {};
+      handles.forEach(h => { byKind[h.kind || 'task'] = (byKind[h.kind || 'task'] || 0) + 1; });
+      const summary = Object.entries(byKind).map(([k, v]) => `${k} ×${v}`).join(' · ');
+      hValEl.textContent = summary;
+      hValEl.title = handles.map(h => `[${h.kind}] ${h.label}`).join('\n');
+    } else {
+      hValEl.textContent = '暂无运行中的异步句柄';
+      hValEl.title = '';
+    }
+    const exts = tree.extensions || {};
+    const extKeys = Object.keys(exts);
+    const extsWrap = document.getElementById('ribbon-exts');
+    if (extsWrap) {
+      extsWrap.innerHTML = extKeys.map(k => {
+        const p = exts[k] || {};
+        const st = p.status || '';
+        const tileCls = st === 'alert' ? 'ribbon-alert' : (st === 'warn' || st === 'warning' ? 'ribbon-warn' : (st === 'ok' ? 'ribbon-ok' : ''));
+        const dotCls = st === 'alert' ? 'tone-alert' : (st === 'warn' || st === 'warning' ? 'tone-warn' : (st === 'ok' ? 'tone-ok' : ''));
+        const items = Array.isArray(p.items) ? p.items : [];
+        const rawSub = p.banner
+          ? String(p.banner).replace(/^[✓✔⚠!]\s*/, '')
+          : (items.length ? items.slice(0, 2).map(it => it.label || '').filter(Boolean).join(' · ') + (items.length > 2 ? ` 等 ${items.length} 项` : '') : '点击查看详情');
+        return `<button type="button" class="ribbon-tile ${tileCls}" data-ribbon-ext="${esc(k)}" title="${esc(p.title || k)}${p.banner ? '\n' + esc(p.banner) : ''}">` +
+          `<div class="ribbon-head">` +
+          `<span class="ribbon-dot ${dotCls}" aria-hidden="true"></span>` +
+          `<span class="ribbon-label">${esc(p.title || k)}</span>` +
+          (p.badge ? `<span class="ribbon-badge mono">${esc(p.badge)}</span>` : '') +
+          `</div>` +
+          `<div class="ribbon-val">${esc(rawSub)}</div>` +
+          `</button>`;
+      }).join('');
+    }
   }
 
   function renderTree(tree, rollups, cnts) {
@@ -188,28 +272,33 @@
       if (!directMatch) cls.push('is-context');
 
       const twisty = visKids.length
-        ? `<button type="button" class="twisty" data-toggle="${esc(n.id)}" aria-expanded="${isCol ? 'false' : 'true'}">${isCol ? '▸' : '▾'}</button>`
-        : '<span class="twisty">·</span>';
+        ? `<button type="button" class="twisty" data-toggle="${esc(n.id)}" aria-expanded="${isCol ? 'false' : 'true'}" aria-label="展开或收起子节点">${SVG_CHEV}</button>`
+        : `<span class="twisty leaf" aria-hidden="true">${SVG_LEAF}</span>`;
+      const focusDot = n.id === tree.active_node_id ? '<span class="focus-dot" title="当前焦点"></span>' : '';
       const prog = allKids.length
-        ? `<span class="prog-mini"><span class="prog-track"><span class="prog-fill" style="width:${rp.pct}%"></span></span>${rp.done}/${rp.total}</span>`
+        ? `<span class="prog-mini" title="子任务完成进度"><span class="prog-track"><span class="prog-fill" style="width:${rp.pct}%"></span></span>${rp.done}/${rp.total}</span>`
         : '';
-      const handles = (n.async_handles || []).filter(h => h.status === 'running' || h.status === 'waiting')
-        .map(h => {
-          const tags = [];
-          if (h.pid != null) tags.push(`PID ${h.pid}`);
-          if (h.lease_minutes != null) tags.push(`TTL ${h.lease_minutes}m`);
-          if (h.heartbeat_file) tags.push('HB');
-          const badge = tags.length ? ` [${tags.join('·')}]` : '';
-          return `<span class="handle-chip">${esc(h.kind)}:${esc(h.label)}${esc(badge)}</span>`;
-        }).join('');
       const ctxTag = !directMatch ? '<span class="ctx-tag">路径</span>' : '';
+
+      const runningH = (n.async_handles || []).filter(h => h.status === 'running' || h.status === 'waiting');
+      const handlesRow = runningH.length
+        ? '<div class="node-handles-row">' + runningH.map(h => {
+            const meta = [];
+            if (h.pid != null) meta.push(`PID ${h.pid}`);
+            if (h.lease_minutes != null) meta.push(`TTL ${h.lease_minutes}m`);
+            if (h.heartbeat_file) meta.push('HB');
+            const metaHtml = meta.length ? `<span class="handle-chip-meta">${esc(meta.join('·'))}</span>` : '';
+            const fullTip = `${h.kind}: ${h.label}${meta.length ? ' [' + meta.join(' · ') + ']' : ''}`;
+            return `<span class="handle-chip" title="${esc(fullTip)}"><span class="handle-chip-kind">${esc(h.kind)}</span><span class="handle-chip-label">${esc(h.label)}</span>${metaHtml}</span>`;
+          }).join('') + '</div>'
+        : '';
+
       return `<li class="tree-item"><div class="${cls.join(' ')}" data-select="${esc(n.id)}">` +
-        `${twisty}<span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span>` +
-        `<span class="node-id">${esc(n.id)}</span>` +
+        `<div class="node-main">` +
+        `<span class="node-lead">${twisty}<span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="node-id">${esc(n.id)}</span>${focusDot}</span>` +
         `<span class="node-title">${esc(n.title)}</span>` +
-        `${ctxTag}${handles}${prog}` +
-        `<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span>` +
-        `<span class="owner-tag">${esc(n.owner)}</span></div>` +
+        `<span class="node-meta">${ctxTag}${prog}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span><span class="owner-tag">${esc(n.owner)}</span></span>` +
+        `</div>${handlesRow}</div>` +
         (!isCol ? buildBranch(n.id, isTerminal(n)) : '') + '</li>';
     }
 
@@ -239,11 +328,11 @@
           : '';
         html += `<li class="tree-item done-archive-item">` +
           `<button type="button" class="done-archive-toggle${isOpen ? ' open' : ''}" data-archive-toggle="${esc(groupKey)}" aria-expanded="${isOpen ? 'true' : 'false'}">` +
-          `<span class="archive-chev">${isOpen ? '▾' : '▸'}</span>` +
+          `<span class="archive-chev" style="${isOpen ? 'transform:rotate(90deg)' : ''}">${SVG_CHEV}</span>` +
           `<span class="archive-lbl">已完成归档</span>` +
           `<span class="archive-cnt">${doneKids.length}</span>` +
           `${subHint}` +
-          `<span class="archive-hint">${isOpen ? '点击收起' : '点击展开'}</span>` +
+          `<span class="archive-hint">${isOpen ? '收起' : '展开'}</span>` +
           `</button>` +
           (isOpen ? `<ul class="tree-branch done-archive-list">${doneKids.map(renderNodeItem).join('')}</ul>` : '') +
           `</li>`;
@@ -251,7 +340,6 @@
       html += '</ul>';
       return html;
     }
-
     const treeHtml = buildBranch(null, false);
     if (treeHtml) {
       rootEl.innerHTML = treeHtml;
@@ -280,119 +368,240 @@
     }
   }
 
-  function renderSideRail(tree, resume) {
-    const nodes = tree.nodes || {};
-    const stackEl = document.getElementById('stack-list');
-    const frames = [];
-    if (resume.active) frames.push({ top: true, id: resume.active.id, title: resume.active.title, status: 'in_progress', priority: resume.active.priority, reason: '当前焦点', checkpoint: (resume.active.checkpoint || {}).summary || '', next_action: (resume.active.checkpoint || {}).next_action || '' });
-    (resume.suspended_stack || []).forEach(s => frames.push(Object.assign({ top: false }, s)));
-    stackEl.innerHTML = frames.length ? frames.map((f, i) =>
-      `<div class="stack-frame ${f.top ? 'top' : 'suspended'}" data-select="${esc(f.id)}">` +
-      `<div><strong>${f.top ? '▶ TOP' : '⏸ #' + i}</strong> <span class="pill prio-${esc(f.priority)}">${esc(f.priority)}</span> ` +
-      `<span class="node-id">${esc(f.id)}</span> ${esc(f.title)}</div>` +
-      (f.reason ? `<div class="stack-meta">原因: ${esc(f.reason)}</div>` : '') +
-      (f.checkpoint ? `<div class="stack-meta">现场快照: ${esc(f.checkpoint)}</div>` : '') +
-      (f.next_action ? `<div class="stack-meta">恢复下一步: ${esc(f.next_action)}</div>` : '') +
-      `</div>`
-    ).join('') : '<div class="empty-hint">当前焦点栈为空</div>';
-
-    const handles = resume.running_handles || [];
-    document.getElementById('handles-cnt').textContent = String(handles.length);
-    document.getElementById('handles-list').innerHTML = handles.length ? handles.map(h => {
-      const badges = [];
-      if (h.pid != null) badges.push(`<span class="owner-tag">PID ${esc(h.pid)}</span>`);
-      if (h.lease_minutes != null) badges.push(`<span class="owner-tag">TTL ${esc(h.lease_minutes)}m</span>`);
-      if (h.heartbeat_file) badges.push(`<span class="owner-tag" title="${esc(h.heartbeat_file)}">HB</span>`);
-      const badgeHtml = badges.length ? ' ' + badges.join(' ') : '';
-      return `<div class="handle-item" data-select="${esc(h.node_id)}" style="cursor:pointer">` +
-        `<div><span class="handle-chip">${esc(h.kind)} · ${esc(h.status)}</span>${badgeHtml} <strong>${esc(h.label)}</strong></div>` +
-        `<div class="stack-meta">归属节点: ${esc(h.node_id)} (${esc(h.node_title)}) ${h.ref ? '· ' + esc(h.ref) : ''}</div></div>`;
-    }).join('') : '<div class="empty-hint">暂无运行中的外部异步句柄</div>';
-
-    const extWrap = document.getElementById('ext-panels');
-    if (extWrap) {
-      const exts = tree.extensions || {};
-      const keys = Object.keys(exts);
-      extWrap.innerHTML = keys.map(k => {
-        const panel = exts[k] || {};
-        const title = panel.title || k;
-        const badge = panel.badge || '';
-        const statusCls = panel.status === 'alert' ? 'overdue' : (panel.status === 'ok' ? 'ok' : '');
-        const banner = panel.banner ? `<div class="audit-banner ${statusCls}">${esc(panel.banner)}</div>` : '';
-        const items = Array.isArray(panel.items) ? '<div class="res-grid">' + panel.items.map(it => {
-          const rowCls = it.tone ? 'res-' + esc(it.tone) : '';
-          return `<div class="res-row ${rowCls}"><div><strong>${esc(it.label || '')}</strong>${it.tag ? ` <span class="owner-tag">${esc(it.tag)}</span>` : ''}${it.detail ? `<span class="stack-meta"> · ${esc(it.detail)}</span>` : ''}</div></div>`;
-        }).join('') + '</div>' : '';
-        return `<section class="card" style="margin-bottom:14px"><div class="card-head"><h3>${esc(title)}</h3>${badge ? `<span class="badge-cnt">${esc(badge)}</span>` : ''}</div><div class="card-body">${banner}${items}</div></section>`;
-      }).join('');
-    }
-
-    const notes = (tree.human_inbox || []).slice().reverse();
-    const unreadCnt = notes.filter(n => !n.acked).length;
-    document.getElementById('inbox-cnt').textContent = `${unreadCnt} 未读 / ${notes.length}`;
-    document.getElementById('inbox-list').innerHTML = notes.length ? notes.slice(0, 10).map(n =>
-      `<div class="note-item ${n.acked ? '' : 'unread'}">` +
-      `<div><strong>${esc(n.note_id)}</strong> [${esc(n.action)}] → <code>${esc(n.node_id || 'ROOT')}</code> ` +
-      `<span class="pill ${n.acked ? 'st-done' : 'st-in_progress'}">${n.acked ? '已消费' : '待 Agent 读取'}</span></div>` +
-      `<div style="margin-top:3px">${esc(n.text)}</div>` +
-      `<div class="stack-meta" title="UTC: ${esc(n.created_at)}">${esc(n.author)} · ${esc(fmtLocalTime(n.created_at))}</div></div>`
-    ).join('') : '<div class="empty-hint">暂无人类异步批注</div>';
-
-    if (!selectedId || !nodes[selectedId]) {
-      const firstActive = Object.values(nodes).find(n => ACTIVE_STATUSES.has(n.status));
-      selectedId = tree.active_node_id || (firstActive && firstActive.id) || Object.keys(nodes)[0] || null;
-    }
-    renderDetail(nodes, selectedId, tree.active_node_id);
-  }
-
   function renderDetail(nodes, id, activeId) {
     const el = document.getElementById('detail-body');
+    const tabIdEl = document.getElementById('tab-detail-id');
     const n = id && nodes[id];
-    if (!n) { el.innerHTML = '<div class="empty-hint">点击左侧任意任务节点查看详情</div>'; return; }
-    document.getElementById('detail-title').textContent = `节点详情 · ${n.id}`;
+    if (!n) {
+      if (tabIdEl) tabIdEl.textContent = '';
+      el.innerHTML = '<div class="empty-hint">点击左侧任意任务节点查看详情、检查点与验收证据</div>';
+      return;
+    }
+    if (tabIdEl) tabIdEl.textContent = n.id;
     const inboxNode = document.getElementById('inbox-node');
     if (inboxNode && !inboxNode.matches(':focus')) inboxNode.value = n.id;
 
-    const actionsHtml = !isStatic ? (
-      `<div class="detail-actions">` +
-      (n.id !== activeId && n.status !== 'done' && n.status !== 'cancelled'
-        ? `<button type="button" class="mini-btn" data-push="${esc(n.id)}">▶ 切为当前焦点 (Push)</button>` : '') +
-      `<select id="detail-prio" class="mini-btn" data-prio-node="${esc(n.id)}">` +
-      ['P0', 'P1', 'P2', 'P3'].map(p => `<option value="${p}"${p === n.priority ? ' selected' : ''}>优先级 ${p}</option>`).join('') +
-      `</select></div>`
-    ) : '';
+    const pushBtn = (!isStatic && n.id !== activeId && n.status !== 'done' && n.status !== 'cancelled')
+      ? `<button type="button" class="detail-push-btn" data-push="${esc(n.id)}">${SVG_PLAY}<span>切为当前焦点</span></button>`
+      : '';
+    const prioSel = !isStatic
+      ? `<select id="detail-prio" class="detail-select" data-prio-node="${esc(n.id)}" aria-label="调整节点优先级">` +
+        ['P0', 'P1', 'P2', 'P3'].map(p => `<option value="${p}"${p === n.priority ? ' selected' : ''}>优先级 ${p}</option>`).join('') +
+        `</select>`
+      : '';
+    const noteJumpBtn = !isStatic ? `<button type="button" class="act-btn" data-open-inbox="${esc(n.id)}">写异步批注</button>` : '';
+    const detailActionsHtml = (pushBtn || prioSel || noteJumpBtn)
+      ? `<div class="detail-actions">${pushBtn}${prioSel}${noteJumpBtn}</div>`
+      : '';
+    const focusTag = n.id === activeId ? '<span class="pill pill-focus"><span class="focus-dot"></span>当前焦点</span>' : '';
 
-    const cp = n.checkpoint ? `<div class="kv-row"><div class="kv-lbl">现场快照 (Checkpoint)</div><div class="cp-box">` +
-      `<div><strong>进度:</strong> ${esc(n.checkpoint.summary || '—')}</div>` +
-      (n.checkpoint.next_action ? `<div><strong>恢复下一步:</strong> ${esc(n.checkpoint.next_action)}</div>` : '') +
-      `</div></div>` : '';
-    const ac = (n.acceptance_criteria || []).length ? `<div class="kv-row"><div class="kv-lbl">验收门禁 (Completion Criteria)</div><ul>` +
-      n.acceptance_criteria.map(c => `<li>${esc(c)}</li>`).join('') + `</ul></div>` : '';
-    const cl = (n.checklist || []).length ? `<div class="kv-row"><div class="kv-lbl">结构化检查项 (Checklist Gate)</div><div class="res-grid">` +
-      n.checklist.map(c => `<div class="res-row"><div><code>${esc(c.key)}</code> <strong>${esc(c.label)}</strong> <span class="pill st-${c.status === 'pass' || c.status === 'fixed' ? 'done' : (c.status === 'fail' ? 'blocked' : 'pending')}">${esc(c.status)}</span>${c.note ? `<span class="stack-meta"> · ${esc(c.note)}</span>` : ''}</div></div>`).join('') + `</div></div>` : '';
-    const ev = (n.evidence || []).length ? `<div class="kv-row"><div class="kv-lbl">已附证据 (Evidence)</div>` +
-      n.evidence.map(e => `<div class="ev-item">${esc(e.note)} ${e.ref ? `<code>${esc(e.ref)}</code>` : ''}</div>`).join('') + `</div>` : '';
+    const tagsHtml = (n.tags || []).length
+      ? `<div class="detail-section"><div class="tag-list">${n.tags.map(t => `<span class="tag-chip">#${esc(t)}</span>`).join('')}</div></div>`
+      : '';
 
-    el.innerHTML = `${actionsHtml}` +
-      `<div class="kv-row"><div class="kv-lbl">标题</div><div><strong>${esc(n.title)}</strong> ` +
-      `<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span></div></div>` +
-      (n.summary ? `<div class="kv-row"><div class="kv-lbl">说明</div><div>${esc(n.summary)}</div></div>` : '') +
-      (n.blocked_reason ? `<div class="kv-row"><div class="kv-lbl">阻塞原因</div><div style="color:var(--err)">${esc(n.blocked_reason)}</div></div>` : '') +
-      ((n.depends_on || []).length ? `<div class="kv-row"><div class="kv-lbl">前置依赖</div><div>${n.depends_on.map(d => `<code>${esc(d)}</code>`).join(', ')}</div></div>` : '') +
-      cp + cl + ac + ev;
+    const summaryHtml = n.summary
+      ? `<div class="detail-section"><div class="kv-lbl">任务说明</div><div class="detail-prose">${esc(n.summary)}</div></div>`
+      : '';
+
+    const blockedHtml = n.blocked_reason
+      ? `<div class="detail-section"><div class="kv-lbl">阻塞原因</div><div class="blocked-box">${esc(n.blocked_reason)}</div></div>`
+      : '';
+
+    const depsHtml = (n.depends_on || []).length
+      ? `<div class="detail-section"><div class="kv-lbl">前置依赖</div><div class="tag-list">${n.depends_on.map(d => `<button type="button" class="dep-chip" data-jump-node="${esc(d)}">${esc(d)}</button>`).join('')}</div></div>`
+      : '';
+
+    const cp = n.checkpoint
+      ? `<div class="detail-section"><div class="kv-lbl"><span>现场快照 (Checkpoint)</span>${n.checkpoint.saved_at ? `<span class="mono" style="font-weight:400">${esc(fmtLocalTime(n.checkpoint.saved_at))}</span>` : ''}</div><div class="cp-box">` +
+        `<div><strong>进度：</strong>${esc(n.checkpoint.summary || '—')}</div>` +
+        (n.checkpoint.next_action ? `<div><strong>恢复下一步：</strong>${esc(n.checkpoint.next_action)}</div>` : '') +
+        `</div></div>`
+      : '';
+
+    const nodeHandles = (n.async_handles || []).filter(h => h.status === 'running' || h.status === 'waiting');
+    const handlesHtml = nodeHandles.length
+      ? `<div class="detail-section"><div class="kv-lbl"><span>节点异步句柄</span><span class="mono">${nodeHandles.length}</span></div>` +
+        nodeHandles.map(h => {
+          const tags = [];
+          if (h.pid != null) tags.push(`<span class="owner-tag mono">PID ${esc(h.pid)}</span>`);
+          if (h.lease_minutes != null) tags.push(`<span class="owner-tag mono">TTL ${esc(h.lease_minutes)}m</span>`);
+          if (h.heartbeat_file) tags.push(`<span class="owner-tag mono" title="${esc(h.heartbeat_file)}">HB</span>`);
+          return `<div class="ev-item"><div class="handle-top-row"><span class="handle-chip"><span class="handle-chip-kind">${esc(h.kind)}</span><span>${esc(h.status)}</span></span>${tags.join('')}</div>` +
+            `<div class="handle-title">${esc(h.label)}</div>` +
+            (h.ref ? `<div class="stack-meta">${renderRef(h.ref)}</div>` : '') + `</div>`;
+        }).join('') + `</div>`
+      : '';
+
+    const cl = (n.checklist || []).length
+      ? `<div class="detail-section"><div class="kv-lbl">结构化检查项 (Checklist Gate)</div><div class="res-grid">` +
+        n.checklist.map(c => `<div class="res-row"><div><code class="ref-code">${esc(c.key)}</code> <strong>${esc(c.label)}</strong> <span class="pill st-${c.status === 'pass' || c.status === 'fixed' ? 'done' : (c.status === 'fail' ? 'blocked' : 'pending')}">${esc(c.status)}</span>${c.note ? `<span class="stack-meta"> · ${esc(c.note)}</span>` : ''}</div></div>`).join('') + `</div></div>`
+      : '';
+
+    const ac = (n.acceptance_criteria || []).length
+      ? `<div class="detail-section"><div class="kv-lbl">验收门禁 (Completion Criteria)</div><ul class="ac-list">` +
+        n.acceptance_criteria.map(c => `<li>${esc(c)}</li>`).join('') + `</ul></div>`
+      : '';
+
+    const ev = (n.evidence || []).length
+      ? `<div class="detail-section"><div class="kv-lbl">已附证据 (Evidence)</div>` +
+        n.evidence.map(e => `<div class="ev-item">${esc(e.note)}${e.ref ? ' ' + renderRef(e.ref) : ''}</div>`).join('') + `</div>`
+      : '';
+
+    el.innerHTML =
+      `<div class="detail-header">` +
+      `<div class="detail-top-meta"><span class="detail-id-pill">${esc(n.id)}</span><span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span>${focusTag}<span class="owner-tag">${esc(n.owner)}</span></div>` +
+      `<h2 class="detail-title-h2">${esc(n.title)}</h2>` +
+      detailActionsHtml +
+      `</div>` +
+      tagsHtml + summaryHtml + blockedHtml + depsHtml + cp + handlesHtml + cl + ac + ev;
+  }
+  function renderInbox(tree) {
+    const notes = (tree.human_inbox || []).slice().reverse();
+    const unreadCnt = notes.filter(n => !n.acked).length;
+    const badge = document.getElementById('inbox-cnt');
+    if (badge) {
+      badge.textContent = unreadCnt > 0 ? String(unreadCnt) : String(notes.length);
+      badge.className = 'tab-badge mono' + (unreadCnt > 0 ? ' has-unread' : '');
+      badge.title = `${unreadCnt} 条未读 / 共 ${notes.length} 条批注`;
+    }
+    const listEl = document.getElementById('inbox-list');
+    listEl.innerHTML = notes.length
+      ? notes.slice(0, 30).map(n =>
+          `<div class="note-item ${n.acked ? '' : 'unread'}">` +
+          `<div class="note-head"><strong>${esc(n.note_id)}</strong><span class="owner-tag">${esc(n.action)}</span>` +
+          (n.node_id ? `<button type="button" class="dep-chip" data-jump-node="${esc(n.node_id)}">${esc(n.node_id)}</button>` : '<span class="owner-tag mono">ROOT</span>') +
+          `<span class="pill ${n.acked ? 'st-done' : 'st-in_progress'}" style="margin-left:auto">${n.acked ? '已消费' : '待读取'}</span></div>` +
+          `<div class="note-body">${esc(n.text)}</div>` +
+          `<div class="note-meta mono" title="UTC: ${esc(n.created_at)}">${esc(n.author)} · ${esc(fmtLocalTime(n.created_at))}</div></div>`
+        ).join('')
+      : '<div class="empty-hint">暂无人类异步批注。在下方写下指令或提醒，Agent 下一轮会自动消费执行。</div>';
+  }
+
+  function renderTelemetry(tree, resume) {
+    const handles = resume.running_handles || [];
+    const exts = tree.extensions || {};
+    const extKeys = Object.keys(exts);
+    const hasAlert = extKeys.some(k => (exts[k] || {}).status === 'alert');
+
+    const tabBadge = document.getElementById('tab-telemetry-cnt');
+    if (tabBadge) {
+      tabBadge.textContent = String(handles.length);
+      tabBadge.className = 'tab-badge mono' + (hasAlert ? ' has-alert' : '');
+      tabBadge.title = hasAlert ? `${handles.length} 个运行中句柄 · 存在告警扩展` : `${handles.length} 个运行中句柄`;
+    }
+
+    document.getElementById('sec-handles-cnt').textContent = String(handles.length);
+    document.getElementById('handles-list').innerHTML = handles.length
+      ? handles.map(h => {
+          const tags = [];
+          if (h.pid != null) tags.push(`<span class="owner-tag mono">PID ${esc(h.pid)}</span>`);
+          if (h.lease_minutes != null) tags.push(`<span class="owner-tag mono">TTL ${esc(h.lease_minutes)}m</span>`);
+          if (h.heartbeat_file) tags.push(`<span class="owner-tag mono" title="${esc(h.heartbeat_file)}">HB</span>`);
+          return `<div class="handle-item" data-jump-node="${esc(h.node_id)}">` +
+            `<div class="handle-top-row"><span class="handle-chip"><span class="handle-chip-kind">${esc(h.kind)}</span><span>${esc(h.status)}</span></span>${tags.join('')}<span class="owner-tag mono" style="margin-left:auto">${esc(h.node_id)}</span></div>` +
+            `<div class="handle-title">${esc(h.label)}</div>` +
+            `<div class="stack-meta">归属：${esc(h.node_title || h.node_id)}${h.ref ? ' · ' + renderRef(h.ref) : ''}</div></div>`;
+        }).join('')
+      : '<div class="empty-hint">暂无运行中的后台异步句柄</div>';
+
+    const frames = [];
+    if (resume.active) {
+      frames.push({
+        top: true, id: resume.active.id, title: resume.active.title, priority: resume.active.priority,
+        reason: '当前焦点', checkpoint: (resume.active.checkpoint || {}).summary || '',
+        next_action: (resume.active.checkpoint || {}).next_action || ''
+      });
+    }
+    (resume.suspended_stack || []).forEach(s => frames.push(Object.assign({ top: false }, s)));
+    document.getElementById('sec-stack-cnt').textContent = String(frames.length);
+    document.getElementById('stack-list').innerHTML = frames.length
+      ? frames.map((f, i) =>
+          `<div class="stack-frame ${f.top ? 'top' : 'suspended'}" data-jump-node="${esc(f.id)}">` +
+          `<div class="handle-top-row"><span class="pill ${f.top ? 'st-in_progress' : 'st-preempted'}">${f.top ? 'TOP' : '挂起 #' + i}</span>` +
+          `<span class="pill prio-${esc(f.priority)}">${esc(f.priority)}</span><span class="node-id">${esc(f.id)}</span></div>` +
+          `<div class="handle-title">${esc(f.title)}</div>` +
+          (f.reason ? `<div class="stack-meta">原因：${esc(f.reason)}</div>` : '') +
+          (f.checkpoint ? `<div class="stack-meta">现场快照：${esc(f.checkpoint)}</div>` : '') +
+          (f.next_action ? `<div class="stack-meta">恢复下一步：${esc(f.next_action)}</div>` : '') +
+          `</div>`
+        ).join('')
+      : '<div class="empty-hint">当前焦点栈为空</div>';
+
+    document.getElementById('sec-exts-cnt').textContent = String(extKeys.length);
+    const extWrap = document.getElementById('ext-panels');
+    extWrap.innerHTML = extKeys.length
+      ? extKeys.map(k => {
+          const panel = exts[k] || {};
+          const title = panel.title || k;
+          const badge = panel.badge || '';
+          const st = panel.status || '';
+          const dotCls = st === 'alert' ? 'tone-alert' : (st === 'warn' || st === 'warning' ? 'tone-warn' : (st === 'ok' ? 'tone-ok' : ''));
+          const bannerCls = st === 'alert' ? 'overdue' : (st === 'warn' || st === 'warning' ? 'warn' : (st === 'ok' ? 'ok' : ''));
+          const banner = panel.banner ? `<div class="audit-banner ${bannerCls}">${esc(panel.banner)}</div>` : '';
+          const items = Array.isArray(panel.items) && panel.items.length
+            ? '<div class="res-grid">' + panel.items.map(it => {
+                const rowCls = it.tone ? 'res-' + esc(it.tone) : '';
+                return `<div class="res-row ${rowCls}"><div><strong>${esc(it.label || '')}</strong>${it.tag ? ` <span class="owner-tag">${esc(it.tag)}</span>` : ''}${it.detail ? `<div class="stack-meta">${esc(it.detail)}</div>` : ''}</div></div>`;
+              }).join('') + '</div>'
+            : '';
+          return `<div class="ext-block" id="ext-panel-${esc(safeDomId(k))}">` +
+            `<div class="ext-block-head"><span class="ext-block-title"><span class="ribbon-dot ${dotCls}" aria-hidden="true"></span><span>${esc(title)}</span></span>${badge ? `<span class="sec-meta mono">${esc(badge)}</span>` : ''}</div>` +
+            `<div class="ext-block-body">${banner}${items || (!banner ? '<div class="stack-meta">无更多条项</div>' : '')}</div></div>`;
+        }).join('')
+      : '<div class="empty-hint">未挂载外部扩展面板</div>';
+  }
+  function switchTab(nextTab, scrollTargetId) {
+    if (!VALID_TABS.has(nextTab)) return;
+    activeTab = nextTab;
+    document.querySelectorAll('#inspector-tabs .seg-tab').forEach(btn => {
+      const isAct = btn.getAttribute('data-tab') === activeTab;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+    });
+    ['detail', 'inbox', 'telemetry'].forEach(t => {
+      const panel = document.getElementById('panel-' + t);
+      if (!panel) return;
+      const isAct = t === activeTab;
+      panel.hidden = !isAct;
+      panel.classList.toggle('active', isAct);
+    });
+    if (scrollTargetId) {
+      requestAnimationFrame(() => {
+        const target = document.getElementById(scrollTargetId);
+        if (!target) return;
+        target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        if (target.classList.contains('ext-block')) {
+          target.classList.remove('highlight');
+          void target.offsetWidth;
+          target.classList.add('highlight');
+          setTimeout(() => target.classList.remove('highlight'), 1400);
+        }
+      });
+    }
   }
 
   function render() {
     if (!payload || !payload.tree) return;
-    const cnts = syncFilterTabs(payload.tree.nodes || {});
-    renderTopbar(payload.tree, payload.resume || {});
-    renderTree(payload.tree, payload.rollups || {}, cnts);
-    renderSideRail(payload.tree, payload.resume || {});
-    const btnPop = document.getElementById('btn-pop-focus');
+    const tree = payload.tree;
+    const resume = payload.resume || {};
+    const nodes = tree.nodes || {};
+    if (!selectedId || !nodes[selectedId]) {
+      const firstActive = Object.values(nodes).find(n => ACTIVE_STATUSES.has(n.status));
+      selectedId = tree.active_node_id || (firstActive && firstActive.id) || Object.keys(nodes)[0] || null;
+    }
+    const cnts = syncFilterTabs(nodes);
+    renderTopbar(tree, resume);
+    renderRibbon(tree, resume);
+    renderTree(tree, payload.rollups || {}, cnts);
+    renderDetail(nodes, selectedId, tree.active_node_id);
+    renderInbox(tree);
+    renderTelemetry(tree, resume);
+    switchTab(activeTab);
+
     const subBtn = document.getElementById('inbox-submit');
-    if (isStatic) {
-      if (btnPop) btnPop.style.display = 'none';
-      if (subBtn) { subBtn.disabled = true; subBtn.textContent = '静态快照只读（运行 tt serve 开启实时批注）'; }
+    if (isStatic && subBtn) {
+      subBtn.disabled = true;
+      subBtn.textContent = '静态快照只读（运行 tt serve 开启实时批注）';
     }
   }
 
@@ -403,7 +612,60 @@
     render();
   }
 
+  function jumpToNode(nodeId, targetTab) {
+    if (!payload || !payload.tree || !payload.tree.nodes || !payload.tree.nodes[nodeId]) return;
+    selectedId = nodeId;
+    if (targetTab) activeTab = targetTab;
+    render();
+    requestAnimationFrame(() => {
+      const row = document.querySelector(`.node-row[data-select="${CSS.escape(nodeId)}"]`);
+      if (row) row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  }
+
   document.addEventListener('click', async e => {
+    if (e.target.closest('a.ext-link')) return;
+
+    const popBtn = e.target.closest('#btn-pop-focus');
+    if (popBtn) {
+      e.stopPropagation();
+      if (isStatic) return;
+      await fetch('/api/focus/pop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ note: 'human UI pop' }) });
+      await loadData(true);
+      return;
+    }
+
+    const ribExt = e.target.closest('[data-ribbon-ext]');
+    if (ribExt) {
+      const key = ribExt.getAttribute('data-ribbon-ext');
+      switchTab('telemetry', 'ext-panel-' + safeDomId(key));
+      return;
+    }
+
+    const ribAct = e.target.closest('[data-ribbon-action]');
+    if (ribAct) {
+      const act = ribAct.getAttribute('data-ribbon-action');
+      if (act === 'handles') {
+        switchTab('telemetry', 'sec-handles');
+      } else if (act === 'focus') {
+        const activeId = payload && payload.tree && payload.tree.active_node_id;
+        if (activeId) jumpToNode(activeId, 'detail');
+        else switchTab('telemetry', 'sec-stack');
+      }
+      return;
+    }
+
+    const openInbox = e.target.closest('[data-open-inbox]');
+    if (openInbox) {
+      const nid = openInbox.getAttribute('data-open-inbox');
+      const inboxNode = document.getElementById('inbox-node');
+      if (inboxNode && nid) inboxNode.value = nid;
+      switchTab('inbox');
+      const ta = document.getElementById('inbox-text');
+      if (ta) ta.focus();
+      return;
+    }
+
     const tog = e.target.closest('[data-toggle]');
     if (tog) {
       e.stopPropagation();
@@ -411,6 +673,7 @@
       collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id);
       render(); return;
     }
+
     const arc = e.target.closest('[data-archive-toggle]');
     if (arc) {
       e.stopPropagation();
@@ -418,27 +681,67 @@
       expandedDoneGroups.has(key) ? expandedDoneGroups.delete(key) : expandedDoneGroups.add(key);
       render(); return;
     }
+
     const fltJump = e.target.closest('[data-set-filter]');
     if (fltJump) { applyFilter(fltJump.getAttribute('data-set-filter')); return; }
+
     if (e.target.closest('[data-clear-search]')) {
       searchQ = '';
       const inp = document.getElementById('search-input');
       if (inp) inp.value = '';
       render(); return;
     }
+
+    const jumpEl = e.target.closest('[data-jump-node]');
+    if (jumpEl) {
+      jumpToNode(jumpEl.getAttribute('data-jump-node'), 'detail');
+      return;
+    }
+
     const sel = e.target.closest('[data-select]');
-    if (sel) { selectedId = sel.getAttribute('data-select'); render(); return; }
+    if (sel) {
+      selectedId = sel.getAttribute('data-select');
+      if (activeTab === 'telemetry') activeTab = 'detail';
+      render(); return;
+    }
+
     const pbtn = e.target.closest('[data-push]');
     if (pbtn && !isStatic) {
       await fetch('/api/focus/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ node_id: pbtn.getAttribute('data-push'), reason: 'human UI push' }) });
       await loadData(true);
     }
   });
-
   document.addEventListener('change', async e => {
     if (e.target && e.target.id === 'detail-prio' && !isStatic) {
       await fetch('/api/node/priority', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ node_id: e.target.getAttribute('data-prio-node'), priority: e.target.value }) });
-      await loadData();
+      await loadData(true);
+    }
+  });
+
+  document.getElementById('inspector-tabs').addEventListener('click', e => {
+    const tab = e.target.closest('[data-tab]');
+    if (!tab) return;
+    switchTab(tab.getAttribute('data-tab'));
+  });
+
+  document.getElementById('inspector-tabs').addEventListener('keydown', e => {
+    const tabs = Array.from(document.querySelectorAll('#inspector-tabs .seg-tab'));
+    const idx = tabs.indexOf(document.activeElement);
+    if (idx < 0) return;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+      next.focus();
+      switchTab(next.getAttribute('data-tab'));
+    }
+  });
+
+  document.getElementById('ribbon-focus').addEventListener('keydown', e => {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) {
+      e.preventDefault();
+      const activeId = payload && payload.tree && payload.tree.active_node_id;
+      if (activeId) jumpToNode(activeId, 'detail');
+      else switchTab('telemetry', 'sec-stack');
     }
   });
 
@@ -446,8 +749,20 @@
     const b = e.target.closest('[data-st]'); if (!b) return;
     applyFilter(b.getAttribute('data-st'));
   });
-  document.getElementById('search-input').addEventListener('input', e => { searchQ = (e.target.value || '').trim().toLowerCase(); render(); });
-  document.addEventListener('keydown', e => { if (e.key === '/' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') { e.preventDefault(); document.getElementById('search-input').focus(); } });
+
+  document.getElementById('search-input').addEventListener('input', e => {
+    searchQ = (e.target.value || '').trim().toLowerCase();
+    render();
+  });
+
+  document.addEventListener('keydown', e => {
+    const tag = document.activeElement ? document.activeElement.tagName : '';
+    if (e.key === '/' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+      e.preventDefault();
+      document.getElementById('search-input').focus();
+    }
+  });
+
   document.getElementById('btn-expand-all').addEventListener('click', () => {
     collapsed.clear();
     expandedDoneGroups.add('__ROOT__');
@@ -458,36 +773,45 @@
     }
     render();
   });
+
   document.getElementById('btn-collapse-done').addEventListener('click', () => {
     if (!payload) return;
     expandedDoneGroups.clear();
     Object.values(payload.tree.nodes || {}).forEach(n => { if (isTerminal(n)) collapsed.add(n.id); });
     render();
   });
+
   document.getElementById('btn-refresh').addEventListener('click', () => loadData(true));
-  document.getElementById('btn-pop-focus').addEventListener('click', async () => {
-    if (isStatic) return;
-    await fetch('/api/focus/pop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ note: 'human UI pop' }) });
-    await loadData(true);
-  });
+
   document.getElementById('inbox-form').addEventListener('submit', async e => {
     e.preventDefault();
     if (isStatic) return;
-    const text = document.getElementById('inbox-text').value.trim();
+    const textEl = document.getElementById('inbox-text');
+    const text = textEl.value.trim();
     if (!text) return;
     const node_id = document.getElementById('inbox-node').value.trim();
     const action = document.getElementById('inbox-action').value;
-    const r = await fetch('/api/inbox', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ node_id, text, action }) });
-    const res = await r.json();
     const msg = document.getElementById('inbox-msg');
-    if (res.ok) {
-      document.getElementById('inbox-text').value = '';
-      msg.textContent = `已写入 ${res.note_id}，Agent 下一轮将自动读取`;
-      await loadData();
-    } else { msg.textContent = '失败: ' + (res.error || ''); }
+    try {
+      const r = await fetch('/api/inbox', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ node_id, text, action }) });
+      const res = await r.json();
+      if (res.ok) {
+        textEl.value = '';
+        msg.className = 'form-msg';
+        msg.textContent = `已写入 ${res.note_id}，Agent 下一轮将自动读取`;
+        await loadData(true);
+      } else {
+        msg.className = 'form-msg err';
+        msg.textContent = '写入失败：' + (res.error || '未知错误');
+      }
+    } catch (err) {
+      msg.className = 'form-msg err';
+      msg.textContent = '网络请求失败，请检查服务是否在线';
+    }
   });
 
   syncFilterTabs(null);
+  switchTab(activeTab);
   loadData();
   if (!isStatic) setInterval(loadData, 2000);
 })();

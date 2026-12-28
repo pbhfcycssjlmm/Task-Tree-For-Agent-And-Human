@@ -76,6 +76,11 @@ class TestBeadsMcpAndServer(unittest.TestCase):
         self.assertIn('data-st="all"', txt)
         self.assertIn("已完成归档", txt)
         self.assertIn("data-archive-toggle", txt)
+        self.assertIn('id="telemetry-ribbon"', txt)
+        self.assertIn('id="inspector-tabs"', txt)
+        self.assertIn('data-tab="detail"', txt)
+        self.assertIn('data-tab="inbox"', txt)
+        self.assertIn('data-tab="telemetry"', txt)
         self.assertNotIn('<link rel="stylesheet" href="app.css">', txt)
         self.assertNotIn('<script src="app.js"></script>', txt)
 
@@ -87,10 +92,12 @@ class TestBeadsMcpAndServer(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
                 index_html = r.read().decode("utf-8")
             self.assertIn('class="flt-btn active" data-st="active"', index_html)
+            self.assertIn('id="ribbon-exts"', index_html)
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/app.js", timeout=5) as r:
                 app_js = r.read().decode("utf-8")
             self.assertIn("isPureDoneSubtree", app_js)
             self.assertIn("FILTER_STORAGE_KEY", app_js)
+            self.assertIn("switchTab", app_js)
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/tree", timeout=5) as r:
                 data = json.loads(r.read().decode())
             self.assertEqual(data["tree"]["active_node_id"], n1.id)

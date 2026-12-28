@@ -7,93 +7,152 @@
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<header class="topbar">
-  <div class="brand-wrap">
-    <div class="brand-title" id="proj-title">Task-Tree</div>
-    <span class="mode-pill" id="mode-pill">CONNECTING</span>
-    <span class="meta-ts" id="updated-ts"></span>
-  </div>
-  <div class="top-stats" id="top-stats"></div>
-</header>
-
-<section class="toolbar">
-  <div class="search-box">
-    <input type="search" id="search-input" placeholder="搜索节点标题、ID、标签或检查点…（快捷键 /）" aria-label="搜索任务节点">
-  </div>
-  <div class="filter-group" id="status-filters" role="group" aria-label="按状态筛选">
-    <button type="button" class="flt-btn active" data-st="active" aria-pressed="true">运行中 <span class="flt-cnt" data-cnt="active">–</span></button>
-    <button type="button" class="flt-btn" data-st="queued" aria-pressed="false">待办/暂停 <span class="flt-cnt" data-cnt="queued">–</span></button>
-    <button type="button" class="flt-btn" data-st="done" aria-pressed="false">已完成 <span class="flt-cnt" data-cnt="done">–</span></button>
-    <button type="button" class="flt-btn" data-st="all" aria-pressed="false">全部 <span class="flt-cnt" data-cnt="all">–</span></button>
-  </div>
-  <div class="toolbar-actions">
-    <button type="button" class="act-btn" id="btn-expand-all">全部展开</button>
-    <button type="button" class="act-btn" id="btn-collapse-done">折叠已完成</button>
-    <button type="button" class="act-btn" id="btn-refresh">立即刷新</button>
-  </div>
-</section>
-
-<main class="layout">
-  <section class="tree-pane">
-    <div class="pane-head">
-      <span>任务管理树（点击任意节点查看详情 / 验收证据 / 异步批注）</span>
-      <span class="pane-hint" id="tree-count"></span>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="brand-wrap">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none">
+          <rect x="2.5" y="2.5" width="5.5" height="5.5" rx="1.5" stroke="currentColor" stroke-width="1.75"/>
+          <rect x="12" y="2.5" width="5.5" height="5.5" rx="1.5" stroke="currentColor" stroke-width="1.75"/>
+          <rect x="12" y="12" width="5.5" height="5.5" rx="1.5" stroke="currentColor" stroke-width="1.75"/>
+          <path d="M8 5.25H12M5.25 8V14.75H12" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </span>
+      <h1 class="brand-title" id="proj-title">Task-Tree</h1>
+      <span class="mode-pill" id="mode-pill"><span class="mode-dot" aria-hidden="true"></span><span id="mode-text">CONNECTING</span></span>
+      <span class="meta-ts" id="updated-ts"></span>
     </div>
-    <div class="tree-root" id="tree-root"></div>
+    <div class="top-stats" id="top-stats" aria-label="任务状态汇总"></div>
+  </header>
+
+  <section class="telemetry-ribbon" id="telemetry-ribbon" aria-label="实时态势概览">
+    <div class="ribbon-track" id="ribbon-track">
+      <div class="ribbon-tile ribbon-focus" id="ribbon-focus" role="button" tabindex="0" data-ribbon-action="focus">
+        <div class="ribbon-head">
+          <span class="ribbon-dot tone-accent" aria-hidden="true"></span>
+          <span class="ribbon-label">当前焦点</span>
+          <span class="ribbon-badge" id="ribbon-stack-badge" hidden></span>
+          <button type="button" class="ribbon-pop-btn" id="btn-pop-focus" title="弹回上一个被挂起任务">Pop 弹回</button>
+        </div>
+        <div class="ribbon-val" id="ribbon-focus-val">加载中…</div>
+      </div>
+
+      <button type="button" class="ribbon-tile ribbon-handles" id="ribbon-handles" data-ribbon-action="handles">
+        <div class="ribbon-head">
+          <span class="ribbon-dot tone-ok" id="ribbon-handles-dot" aria-hidden="true"></span>
+          <span class="ribbon-label">运行中句柄</span>
+          <span class="ribbon-badge mono" id="handles-cnt">–</span>
+        </div>
+        <div class="ribbon-val" id="ribbon-handles-val">检测后台异步任务…</div>
+      </button>
+
+      <div class="ribbon-exts" id="ribbon-exts"></div>
+    </div>
   </section>
 
-  <aside class="side-rail">
-    <section class="card" id="stack-card">
-      <div class="card-head">
-        <h3>焦点抢占栈（Focus / Interrupt Stack）</h3>
-        <button type="button" class="mini-btn" id="btn-pop-focus" title="弹回上一个被挂起任务">Pop 弹回</button>
-      </div>
-      <div class="card-body" id="stack-list"></div>
-    </section>
-
-    <section class="card" id="handles-card">
-      <div class="card-head">
-        <h3>后台异步任务句柄（Experiments / PR / Cron）</h3>
-        <span class="badge-cnt" id="handles-cnt">0</span>
-      </div>
-      <div class="card-body" id="handles-list"></div>
-    </section>
-
-    <div id="ext-panels"></div>
-
-    <section class="card" id="detail-card">
-      <div class="card-head">
-        <h3 id="detail-title">节点详情与人类异步批注（Human Inbox）</h3>
-      </div>
-      <div class="card-body" id="detail-body"></div>
-    </section>
-
-    <section class="card" id="inbox-card">
-      <div class="card-head">
-        <h3>人类异步批注箱（Agent 下一轮自动消费）</h3>
-        <span class="badge-cnt" id="inbox-cnt">0</span>
-      </div>
-      <div class="card-body">
-        <div id="inbox-list"></div>
-        <form id="inbox-form" class="inbox-form">
-          <div class="inbox-row">
-            <select id="inbox-action" aria-label="批注类型">
-              <option value="comment">批注 / 提醒</option>
-              <option value="reprioritize">调整优先级</option>
-              <option value="pause">暂停该分支</option>
-              <option value="resume">恢复该分支</option>
-              <option value="redirect">方向修正</option>
-            </select>
-            <input type="text" id="inbox-node" placeholder="关联节点ID（默认当前选中）">
+  <main class="workspace">
+    <section class="pane tree-pane" aria-label="任务管理树">
+      <div class="pane-toolbar">
+        <div class="toolbar-row">
+          <div class="search-box">
+            <svg class="search-ico" width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <circle cx="9" cy="9" r="6" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M13.5 13.5L17.5 17.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+            <input type="search" id="search-input" placeholder="搜索节点标题、ID、标签或检查点… (/)" aria-label="搜索任务节点">
           </div>
-          <textarea id="inbox-text" rows="2" placeholder="写下你的批注或新指令，无需打断 Agent，下一轮会自动读取执行…"></textarea>
-          <button type="submit" class="primary-btn" id="inbox-submit">写入 Human Inbox</button>
-          <span class="form-msg" id="inbox-msg"></span>
-        </form>
+          <div class="filter-group" id="status-filters" role="group" aria-label="按状态筛选">
+            <button type="button" class="flt-btn active" data-st="active" aria-pressed="true">运行中 <span class="flt-cnt" data-cnt="active">–</span></button>
+            <button type="button" class="flt-btn" data-st="queued" aria-pressed="false">待办/暂停 <span class="flt-cnt" data-cnt="queued">–</span></button>
+            <button type="button" class="flt-btn" data-st="done" aria-pressed="false">已完成 <span class="flt-cnt" data-cnt="done">–</span></button>
+            <button type="button" class="flt-btn" data-st="all" aria-pressed="false">全部 <span class="flt-cnt" data-cnt="all">–</span></button>
+          </div>
+        </div>
+        <div class="toolbar-sub">
+          <span class="pane-hint" id="tree-count">正在载入任务树…</span>
+          <div class="toolbar-actions">
+            <button type="button" class="act-btn" id="btn-expand-all">全部展开</button>
+            <button type="button" class="act-btn" id="btn-collapse-done">折叠已完成</button>
+            <button type="button" class="act-btn" id="btn-refresh">立即刷新</button>
+          </div>
+        </div>
       </div>
+      <div class="pane-scroll tree-root" id="tree-root"></div>
     </section>
-  </aside>
-</main>
+
+    <aside class="pane inspector-pane" aria-label="聚焦工作台">
+      <div class="inspector-tabs" id="inspector-tabs" role="tablist" aria-label="工作台视图切换">
+        <button type="button" class="seg-tab active" role="tab" id="tab-btn-detail" data-tab="detail" aria-selected="true" aria-controls="panel-detail">
+          <span class="tab-label">节点详情</span>
+          <span class="tab-sub mono" id="tab-detail-id"></span>
+        </button>
+        <button type="button" class="seg-tab" role="tab" id="tab-btn-inbox" data-tab="inbox" aria-selected="false" aria-controls="panel-inbox">
+          <span class="tab-label">异步批注</span>
+          <span class="tab-badge mono" id="inbox-cnt">0</span>
+        </button>
+        <button type="button" class="seg-tab" role="tab" id="tab-btn-telemetry" data-tab="telemetry" aria-selected="false" aria-controls="panel-telemetry">
+          <span class="tab-label">运行态势</span>
+          <span class="tab-badge mono" id="tab-telemetry-cnt">0</span>
+        </button>
+      </div>
+
+      <div class="tab-panel active" id="panel-detail" role="tabpanel" aria-labelledby="tab-btn-detail">
+        <div class="pane-scroll inspector-scroll" id="detail-body"></div>
+      </div>
+
+      <div class="tab-panel" id="panel-inbox" role="tabpanel" aria-labelledby="tab-btn-inbox" hidden>
+        <div class="inbox-layout">
+          <div class="pane-scroll inbox-feed" id="inbox-list"></div>
+          <form id="inbox-form" class="inbox-composer">
+            <div class="inbox-row">
+              <select id="inbox-action" aria-label="批注类型">
+                <option value="comment">批注 / 提醒</option>
+                <option value="reprioritize">调整优先级</option>
+                <option value="pause">暂停该分支</option>
+                <option value="resume">恢复该分支</option>
+                <option value="redirect">方向修正</option>
+              </select>
+              <input type="text" id="inbox-node" placeholder="关联节点ID（默认当前选中）" aria-label="关联节点ID">
+            </div>
+            <textarea id="inbox-text" rows="2" placeholder="写下你的批注或新指令，无需打断 Agent，下一轮会自动读取执行…"></textarea>
+            <div class="composer-foot">
+              <button type="submit" class="primary-btn" id="inbox-submit">写入 Human Inbox</button>
+              <span class="form-msg" id="inbox-msg" role="status" aria-live="polite"></span>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <div class="tab-panel" id="panel-telemetry" role="tabpanel" aria-labelledby="tab-btn-telemetry" hidden>
+        <div class="pane-scroll inspector-scroll telemetry-detail">
+          <section class="tel-section" id="sec-handles">
+            <div class="tel-sec-head">
+              <h2>后台异步句柄</h2>
+              <span class="sec-meta mono" id="sec-handles-cnt">0</span>
+            </div>
+            <div id="handles-list"></div>
+          </section>
+
+          <section class="tel-section" id="sec-stack">
+            <div class="tel-sec-head">
+              <h2>焦点抢占栈</h2>
+              <span class="sec-meta mono" id="sec-stack-cnt">0</span>
+            </div>
+            <div id="stack-list"></div>
+          </section>
+
+          <section class="tel-section" id="sec-exts">
+            <div class="tel-sec-head">
+              <h2>扩展状态面板</h2>
+              <span class="sec-meta mono" id="sec-exts-cnt">0</span>
+            </div>
+            <div id="ext-panels"></div>
+          </section>
+        </div>
+      </div>
+    </aside>
+  </main>
+</div>
 <script src="app.js"></script>
 </body>
 </html>
