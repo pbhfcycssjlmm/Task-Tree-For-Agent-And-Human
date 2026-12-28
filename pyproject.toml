@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "task-tree-for-agent-and-human"
-version = "0.1.0"
+version = "0.2.0"
 description = "Git-native hierarchical task tree with Focus/Interrupt preemption stack, compaction-proof resume, and Human Live Web UI."
 readme = "README.md"
 license = {text = "Apache-2.0"}

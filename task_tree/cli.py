@@ -51,8 +51,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("push", help="Preempt current focus (saving checkpoint) and focus node")
     p.add_argument("node_id")
     p.add_argument("--reason", default="")
-    p.add_argument("--checkpoint", default="")
-    p.add_argument("--next", dest="next_action", default="")
+    p.add_argument("--checkpoint", default="", help="Checkpoint summary saved on the PREEMPTED node")
+    p.add_argument("--next", dest="next_action", default="", help="Resume next action saved on the PREEMPTED node")
+    p.add_argument("--target-next", dest="target_next", default="", help="Initial next action saved on the NEWLY FOCUSED node")
 
     p = sub.add_parser("pop", help="Pop Focus Stack and resume previous suspended task")
     p.add_argument("--note", default="")
@@ -67,6 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--evidence", default="")
     p.add_argument("--ref", default="")
     p.add_argument("--force", action="store_true")
+    p.add_argument("--pop", action="store_true", dest="auto_pop", help="Also restore previous suspended focus frame")
 
     p = sub.add_parser("status", help="Update node status / blocked reason / priority")
     p.add_argument("node_id")
@@ -87,11 +89,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", dest="payload_json", default="", help="JSON object or file path (empty with --delete removes it)")
     p.add_argument("--delete", action="store_true")
 
-    p = sub.add_parser("inbox", help="Add or acknowledge Human Inbox notes")
+    p = sub.add_parser("inbox", help="List, add, or acknowledge Human Inbox notes")
     p.add_argument("--node", default="")
     p.add_argument("--text", default="")
     p.add_argument("--action", default="comment")
     p.add_argument("--ack", default="")
+    p.add_argument("--unread", action="store_true", help="When listing, show only unread notes")
+
+    p = sub.add_parser("doctor", help="Audit Task-Tree structural health (stale stack, zombie handles, empty notes)")
+    p.add_argument("--fix", action="store_true", help="Auto-repair safe structural issues (prune terminal stack frames & empty acked notes)")
+    p.add_argument("--max-handle-age-hours", type=float, default=6.0)
+    p.add_argument("--json", action="store_true", dest="as_json")
 
     p = sub.add_parser("resume", help="Print compaction-proof recovery summary (<600 tokens)")
     p.add_argument("--json", action="store_true", dest="as_json")
@@ -104,6 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("serve", help="Run live Human Web UI server (auto-refresh + Human Inbox)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8787)
+    p.add_argument("--sync-cmd", default="", help="Optional extension sync command executed when tree.json changes")
 
     p = sub.add_parser("beads-import", help="Import from steveyegge/beads .beads/issues.jsonl")
     p.add_argument("jsonl")
@@ -145,7 +154,13 @@ def main(argv: list[str] | None = None) -> int:
             for it in items:
                 print(f"- [{it['priority']}] {it['id']} {it['title']} tags={it['tags']}")
     elif args.cmd == "push":
-        n = eng.push_focus(args.node_id, reason=args.reason, checkpoint_summary=args.checkpoint, checkpoint_next=args.next_action)
+        n = eng.push_focus(
+            args.node_id,
+            reason=args.reason,
+            checkpoint_summary=args.checkpoint,
+            checkpoint_next=args.next_action,
+            target_next=args.target_next,
+        )
         print(f"Focus -> {n.id}: {n.title}")
     elif args.cmd == "pop":
         restored = eng.pop_focus(note=args.note)
@@ -154,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
         eng.save_checkpoint(args.node_id, args.summary, args.next_action)
         print(f"Checkpoint saved on {args.node_id}")
     elif args.cmd == "done":
-        eng.complete_node(args.node_id, evidence=args.evidence, ref=args.ref, force=args.force)
+        eng.complete_node(args.node_id, evidence=args.evidence, ref=args.ref, force=args.force, auto_pop=args.auto_pop)
         print(f"Completed {args.node_id}")
     elif args.cmd == "status":
         eng.update_node(args.node_id, status=args.status, priority=args.priority, blocked_reason=args.blocked_reason)
@@ -174,9 +189,29 @@ def main(argv: list[str] | None = None) -> int:
         if args.ack:
             eng.ack_human_note(args.ack)
             print(f"Acked {args.ack}")
-        else:
+        elif args.text.strip():
             note = eng.add_human_note(args.node, args.text, action=args.action)
             print(f"Added Human Inbox note {note.note_id}")
+        else:
+            notes = eng.list_human_notes(unread_only=args.unread)
+            if not notes:
+                print("Human Inbox is empty.")
+            else:
+                for n in notes:
+                    st = "acked" if n.acked else "UNREAD"
+                    print(f"- [{n.note_id}] ({st}, {n.action}) on {n.node_id or 'ROOT'}: {n.text}")
+    elif args.cmd == "doctor":
+        repaired = eng.repair_health() if args.fix else None
+        rep = eng.audit_health(max_handle_age_hours=args.max_handle_age_hours)
+        if repaired is not None:
+            rep["repaired"] = repaired
+        if args.as_json:
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+        else:
+            print(f"Task-Tree Doctor: ok={rep['ok']} errors={rep['error_count']} warnings={rep['warning_count']}")
+            for it in rep["issues"]:
+                print(f"  [{it['severity'].upper()}] {it['code']}: {it['message']}")
+        return 0 if rep["ok"] else 1
     elif args.cmd == "resume":
         print(json.dumps(eng.build_resume_packet(), indent=2, ensure_ascii=False) if args.as_json else eng.render_resume_markdown())
     elif args.cmd == "tree":
@@ -185,7 +220,7 @@ def main(argv: list[str] | None = None) -> int:
         out = export_static_html(store, args.out)
         print(f"Exported standalone HTML snapshot -> {out}")
     elif args.cmd == "serve":
-        run_server(store, host=args.host, port=args.port)
+        run_server(store, host=args.host, port=args.port, sync_cmd=args.sync_cmd)
     elif args.cmd == "beads-import":
         print(f"Imported {import_beads_jsonl(store, args.jsonl)} issues from {args.jsonl}")
     elif args.cmd == "beads-export":

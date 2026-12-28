@@ -34,7 +34,8 @@
       if (!r.ok) return;
       const next = await r.json();
       const t = next.tree || {};
-      const sig = `${t.updated_at || ''}|${(t.human_inbox || []).length}|${JSON.stringify(t.extensions || {}).length}`;
+      const inboxSig = (t.human_inbox || []).map(x => `${x.note_id}:${x.acked ? 1 : 0}`).join(',');
+      const sig = `${t.updated_at || ''}|${t.active_node_id || ''}|${inboxSig}|${JSON.stringify(t.extensions || {})}`;
       if (!force && sig === lastRenderedSig) return;
       lastRenderedSig = sig;
       payload = next;
@@ -266,7 +267,7 @@
     Object.values(payload.tree.nodes || {}).forEach(n => { if (n.status === 'done') collapsed.add(n.id); });
     render();
   });
-  document.getElementById('btn-refresh').addEventListener('click', loadData);
+  document.getElementById('btn-refresh').addEventListener('click', () => loadData(true));
   document.getElementById('btn-pop-focus').addEventListener('click', async () => {
     if (isStatic) return;
     await fetch('/api/focus/pop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ note: 'human UI pop' }) });

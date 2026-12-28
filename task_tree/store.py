@@ -2,18 +2,28 @@
 """Git-native atomic JSON store + append-only JSONL event log for task trees."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import subprocess
 import tempfile
+import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from .models import FocusFrame, HumanNote, SCHEMA_VERSION, TaskNode, utc_now
 
 DEFAULT_DIRNAME = ".tasktree"
 TREE_FILENAME = "tree.json"
 EVENTS_FILENAME = "events.jsonl"
+LOCK_FILENAME = ".lock"
+_POST_SAVE_SKIP_EVENTS = frozenset({"init", "ext_set", "ext_delete"})
 
 
 @dataclass
@@ -78,17 +88,48 @@ class TreeStore:
             self.data_dir = p / DEFAULT_DIRNAME
             self.tree_path = self.data_dir / TREE_FILENAME
         self.events_path = self.data_dir / EVENTS_FILENAME
+        self.lock_path = self.data_dir / LOCK_FILENAME
+        self._thread_lock = threading.RLock()
+        self._lock_depth = 0
+        self._pending_hook_event: dict[str, Any] | None = None
+
+    @contextlib.contextmanager
+    def lock(self) -> Iterator[None]:
+        """Serialize concurrent read-modify-write ops across threads & processes."""
+        pending: dict[str, Any] | None = None
+        with self._thread_lock:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            fh = None
+            if self._lock_depth == 0 and fcntl is not None:
+                fh = self.lock_path.open("a+", encoding="utf-8")
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
+                if fh is not None:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        fh.close()
+                if self._lock_depth == 0 and self._pending_hook_event is not None:
+                    pending = self._pending_hook_event
+                    self._pending_hook_event = None
+        if pending is not None:
+            self._run_post_save_hook(pending)
 
     def exists(self) -> bool:
         return self.tree_path.exists()
 
     def init(self, project: str, description: str = "", force: bool = False) -> TreeDoc:
-        if self.exists() and not force:
-            raise FileExistsError(f"Task tree already exists at {self.tree_path}")
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        doc = TreeDoc(project=project, description=description)
-        self.save(doc, event={"type": "init", "project": project})
-        return doc
+        with self.lock():
+            if self.exists() and not force:
+                raise FileExistsError(f"Task tree already exists at {self.tree_path}")
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            doc = TreeDoc(project=project, description=description)
+            self.save(doc, event={"type": "init", "project": project})
+            return doc
 
     def load(self) -> TreeDoc:
         if not self.exists():
@@ -98,24 +139,44 @@ class TreeStore:
         raw = json.loads(self.tree_path.read_text(encoding="utf-8"))
         return TreeDoc.from_dict(raw)
 
-    def save(self, doc: TreeDoc, event: dict[str, Any] | None = None) -> None:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        doc.updated_at = utc_now()
-        payload = json.dumps(doc.to_dict(), indent=2, ensure_ascii=False) + "\n"
-        fd, tmp = tempfile.mkstemp(prefix=".tree_", suffix=".tmp", dir=str(self.data_dir))
+    def _run_post_save_hook(self, event: dict[str, Any] | None) -> None:
+        cmd = os.environ.get("TASKTREE_POST_SAVE_CMD", "").strip()
+        if not cmd or os.environ.get("TASKTREE_IN_POST_SAVE") == "1":
+            return
+        etype = str((event or {}).get("type") or "")
+        if etype in _POST_SAVE_SKIP_EVENTS:
+            return
+        env = dict(os.environ)
+        env["TASKTREE_IN_POST_SAVE"] = "1"
+        env["TASKTREE_ROOT"] = str(self.data_dir)
+        env["TASKTREE_EVENT_TYPE"] = etype
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, self.tree_path)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        if event is not None:
-            rec = {"ts": doc.updated_at, **event}
-            with self.events_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            subprocess.run(cmd, shell=True, env=env, capture_output=True, text=True, timeout=3)
+        except Exception:
+            pass
+
+    def save(self, doc: TreeDoc, event: dict[str, Any] | None = None) -> None:
+        with self.lock():
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            doc.schema_version = SCHEMA_VERSION
+            doc.updated_at = utc_now()
+            payload = json.dumps(doc.to_dict(), indent=2, ensure_ascii=False) + "\n"
+            fd, tmp = tempfile.mkstemp(prefix=".tree_", suffix=".tmp", dir=str(self.data_dir))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, self.tree_path)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            if event is not None:
+                rec = {"ts": doc.updated_at, **event}
+                with self.events_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                if str(event.get("type") or "") not in _POST_SAVE_SKIP_EVENTS:
+                    self._pending_hook_event = event
 
     def recent_events(self, limit: int = 30) -> list[dict[str, Any]]:
         if not self.events_path.exists():

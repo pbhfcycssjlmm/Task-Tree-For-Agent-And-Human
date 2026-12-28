@@ -19,6 +19,7 @@ VALID_STATUSES = (
 )
 VALID_PRIORITIES = ("P0", "P1", "P2", "P3")
 VALID_CHECK_STATUSES = ("pending", "pass", "fixed", "deferred", "fail")
+VALID_INBOX_ACTIONS = ("comment", "reprioritize", "pause", "resume", "redirect")
 TERMINAL_STATUSES = {"done", "cancelled"}
 
 

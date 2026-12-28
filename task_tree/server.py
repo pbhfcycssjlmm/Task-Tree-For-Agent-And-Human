@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import threading
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -48,7 +51,26 @@ def export_static_html(store: TreeStore, output_path: Path | str) -> Path:
     return out
 
 
-def make_handler(store: TreeStore) -> type[BaseHTTPRequestHandler]:
+def make_handler(store: TreeStore, *, sync_cmd: str = "") -> type[BaseHTTPRequestHandler]:
+    last_sync_mtime: list[float] = [-1.0]
+    sync_lock = threading.Lock()
+
+    def _maybe_sync() -> None:
+        cmd = sync_cmd.strip()
+        if not cmd or not store.exists():
+            return
+        with sync_lock:
+            try:
+                mt = store.tree_path.stat().st_mtime
+                if mt == last_sync_mtime[0]:
+                    return
+                env = dict(os.environ)
+                env["TASKTREE_IN_POST_SAVE"] = "1"
+                subprocess.run(cmd, shell=True, env=env, capture_output=True, text=True, timeout=3)
+                last_sync_mtime[0] = store.tree_path.stat().st_mtime
+            except Exception:
+                pass
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return  # keep terminal clean
@@ -85,6 +107,7 @@ def make_handler(store: TreeStore) -> type[BaseHTTPRequestHandler]:
                 return self._send_file(UI_DIR / "app.js", "application/javascript; charset=utf-8")
             if parsed.path == "/api/tree":
                 try:
+                    _maybe_sync()
                     return self._send_json(build_ui_payload(store))
                 except Exception as exc:
                     return self._send_json({"error": str(exc)}, status=500)
@@ -127,8 +150,8 @@ def make_handler(store: TreeStore) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-def run_server(store: TreeStore, host: str = "127.0.0.1", port: int = 8787) -> None:
-    srv = ThreadingHTTPServer((host, port), make_handler(store))
+def run_server(store: TreeStore, host: str = "127.0.0.1", port: int = 8787, *, sync_cmd: str = "") -> None:
+    srv = ThreadingHTTPServer((host, port), make_handler(store, sync_cmd=sync_cmd))
     print(f"Task-Tree Human Live UI serving {store.tree_path} at http://{host}:{port}/", flush=True)
     try:
         srv.serve_forever()
