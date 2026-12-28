@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .models import FocusFrame, HumanNote, SCHEMA_VERSION, TaskNode, utc_now
+from .models import AuditPolicy, AuditRecord, FocusFrame, HumanNote, ResourceSlot, SCHEMA_VERSION, TaskNode, utc_now
 
 DEFAULT_DIRNAME = ".tasktree"
 TREE_FILENAME = "tree.json"
@@ -26,8 +26,12 @@ class TreeDoc:
     focus_stack: list[FocusFrame] = field(default_factory=list)
     nodes: dict[str, TaskNode] = field(default_factory=dict)
     human_inbox: list[HumanNote] = field(default_factory=list)
+    resources: dict[str, ResourceSlot] = field(default_factory=dict)
+    audit_policy: AuditPolicy | None = None
+    audit_history: list[AuditRecord] = field(default_factory=list)
     next_seq: int = 1
     next_note_seq: int = 1
+    next_audit_seq: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -39,13 +43,19 @@ class TreeDoc:
             "focus_stack": [asdict(f) for f in self.focus_stack],
             "nodes": {nid: self.nodes[nid].to_dict() for nid in sorted(self.nodes)},
             "human_inbox": [asdict(n) for n in self.human_inbox],
+            "resources": {rid: asdict(self.resources[rid]) for rid in sorted(self.resources)},
+            "audit_policy": asdict(self.audit_policy) if self.audit_policy else None,
+            "audit_history": [asdict(a) for a in self.audit_history],
             "next_seq": self.next_seq,
             "next_note_seq": self.next_note_seq,
+            "next_audit_seq": self.next_audit_seq,
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "TreeDoc":
         nodes_raw = d.get("nodes") or {}
+        res_raw = d.get("resources") or {}
+        hist_raw = d.get("audit_history") or []
         return cls(
             schema_version=str(d.get("schema_version") or SCHEMA_VERSION),
             project=str(d.get("project") or "Untitled Project"),
@@ -55,8 +65,12 @@ class TreeDoc:
             focus_stack=[FocusFrame.from_dict(x) for x in d.get("focus_stack", [])],
             nodes={k: TaskNode.from_dict(v) for k, v in nodes_raw.items()},
             human_inbox=[HumanNote.from_dict(x) for x in d.get("human_inbox", [])],
+            resources={k: ResourceSlot.from_dict(v) for k, v in res_raw.items()},
+            audit_policy=AuditPolicy.from_dict(d.get("audit_policy")),
+            audit_history=[AuditRecord.from_dict(x) for x in hist_raw],
             next_seq=int(d.get("next_seq") or (len(nodes_raw) + 1)),
             next_note_seq=int(d.get("next_note_seq") or (len(d.get("human_inbox", [])) + 1)),
+            next_audit_seq=int(d.get("next_audit_seq") or (len(hist_raw) + 1)),
         )
 
 

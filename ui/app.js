@@ -25,7 +25,8 @@
       const r = await fetch('/api/tree', { cache: 'no-store' });
       if (!r.ok) return;
       const next = await r.json();
-      const sig = `${(next.tree || {}).updated_at || ''}|${((next.tree || {}).human_inbox || []).length}`;
+      const t = next.tree || {};
+      const sig = `${t.updated_at || ''}|${(t.human_inbox || []).length}|${(t.audit_history || []).length}|${Object.keys(t.resources || {}).length}`;
       if (!force && sig === lastRenderedSig) return;
       lastRenderedSig = sig;
       payload = next;
@@ -130,9 +131,45 @@
     document.getElementById('handles-cnt').textContent = String(handles.length);
     document.getElementById('handles-list').innerHTML = handles.length ? handles.map(h =>
       `<div class="handle-item" data-select="${esc(h.node_id)}" style="cursor:pointer">` +
-      `<div><span class="handle-chip">${esc(h.kind)} · ${esc(h.status)}</span> <strong>${esc(h.label)}</strong></div>` +
+      `<div><span class="handle-chip">${esc(h.kind)} · ${esc(h.status)}${h.resource ? ' @' + esc(h.resource) : ''}</span> <strong>${esc(h.label)}</strong></div>` +
       `<div class="stack-meta">归属节点: ${esc(h.node_id)} (${esc(h.node_title)}) ${h.ref ? '· ' + esc(h.ref) : ''}</div></div>`
     ).join('') : '<div class="empty-hint">暂无运行中的外部异步句柄</div>';
+
+    const resources = resume.resources || [];
+    const resEl = document.getElementById('resources-list');
+    const resCnt = document.getElementById('resources-cnt');
+    if (resEl && resCnt) {
+      const idleN = resources.filter(r => r.effective_status === 'idle').length;
+      resCnt.textContent = `${idleN} 空闲 / ${resources.length}`;
+      const stLbl = { idle: 'IDLE', busy: 'RUNNING', excluded: 'EXCLUDED', maintenance: 'MAINT' };
+      resEl.innerHTML = resources.length ? '<div class="res-grid">' + resources.map(r => {
+        const lb = r.leased_by ? ` · <code>${esc(r.leased_by.node_id)}</code> ${esc(r.leased_by.label)}` : (r.note ? ` · ${esc(r.note)}` : '');
+        const btn = !isStatic && r.effective_status !== 'busy'
+          ? `<button type="button" class="mini-btn" data-res-toggle="${esc(r.resource_id)}" data-res-next="${r.status === 'excluded' ? 'idle' : 'excluded'}">${r.status === 'excluded' ? '解禁' : '禁用'}</button>`
+          : '';
+        return `<div class="res-row res-${esc(r.effective_status)}"><div><strong>${esc(r.resource_id)}</strong> <span class="owner-tag">${esc(r.group)}</span> <span class="pill">${stLbl[r.effective_status] || esc(r.effective_status)}</span><span class="stack-meta">${lb}</span></div>${btn}</div>`;
+      }).join('') + '</div>' : '<div class="empty-hint">未注册并行资源池（运行 tt resource set 注册）</div>';
+    }
+
+    const audit = resume.audit || {};
+    const auditEl = document.getElementById('audit-body');
+    if (auditEl) {
+      if (!audit.enabled) {
+        auditEl.innerHTML = '<div class="empty-hint">未启用定期自审门禁（运行 tt audit configure 开启）</div>';
+      } else {
+        const last = audit.last_audit;
+        const cls = audit.overdue ? 'overdue' : 'ok';
+        const banner = audit.overdue
+          ? `⚠️ 自审已到期（${esc((audit.reasons || []).join('；'))}）`
+          : `✓ 节律正常：距上次自审已完成 ${audit.tasks_since_last || 0}/${audit.every_n_done} 个任务` + (audit.hours_since_last != null ? ` · ${audit.hours_since_last}h/${audit.every_hours}h` : '');
+        const lastHtml = last
+          ? `<div class="stack-meta">最近一次: <strong>${esc(last.audit_id)}</strong> [${esc(last.verdict)}] · ${esc(last.completed_at)} · ${esc(last.summary)}</div>`
+          : '<div class="stack-meta">尚无已归档自审记录</div>';
+        auditEl.innerHTML = `<div class="audit-banner ${cls}">${banner}</div>${lastHtml}` +
+          `<div class="stack-meta" style="margin-top:4px">强制核验维度（共 ${(audit.dimensions || []).length} 项）:</div>` +
+          `<ol class="audit-dims">${(audit.dimensions || []).map(d => `<li>${esc(d)}</li>`).join('')}</ol>`;
+      }
+    }
 
     const notes = (tree.human_inbox || []).slice().reverse();
     const unreadCnt = notes.filter(n => !n.acked).length;
@@ -190,9 +227,11 @@
     renderTree(payload.tree, payload.rollups || {});
     renderSideRail(payload.tree, payload.resume || {});
     const btnPop = document.getElementById('btn-pop-focus');
+    const btnAudit = document.getElementById('btn-spawn-audit');
     const subBtn = document.getElementById('inbox-submit');
     if (isStatic) {
       if (btnPop) btnPop.style.display = 'none';
+      if (btnAudit) btnAudit.style.display = 'none';
       if (subBtn) { subBtn.disabled = true; subBtn.textContent = '静态快照只读（运行 tt serve 开启实时批注）'; }
     }
   }
@@ -210,7 +249,12 @@
     const pbtn = e.target.closest('[data-push]');
     if (pbtn && !isStatic) {
       await fetch('/api/focus/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ node_id: pbtn.getAttribute('data-push'), reason: 'human UI push' }) });
-      await loadData();
+      await loadData(true);
+    }
+    const rbtn = e.target.closest('[data-res-toggle]');
+    if (rbtn && !isStatic) {
+      await fetch('/api/resource/status', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ resource_id: rbtn.getAttribute('data-res-toggle'), status: rbtn.getAttribute('data-res-next'), note: 'toggled in Web UI' }) });
+      await loadData(true);
     }
   });
 
@@ -239,7 +283,13 @@
   document.getElementById('btn-pop-focus').addEventListener('click', async () => {
     if (isStatic) return;
     await fetch('/api/focus/pop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ note: 'human UI pop' }) });
-    await loadData();
+    await loadData(true);
+  });
+  const btnAudit = document.getElementById('btn-spawn-audit');
+  if (btnAudit) btnAudit.addEventListener('click', async () => {
+    if (isStatic) return;
+    await fetch('/api/audit/spawn', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: 'human UI audit trigger' }) });
+    await loadData(true);
   });
   document.getElementById('inbox-form').addEventListener('submit', async e => {
     e.preventDefault();

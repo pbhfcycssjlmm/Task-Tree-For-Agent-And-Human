@@ -57,6 +57,22 @@ python3 -m task_tree export-html -o tasktree_snapshot.html
 
 ```bash
 # Bidirectional sync with steveyegge/beads
+# Parallel Resource Pool & Conflict-Free Dispatch (v0.2.0)
+python3 -m task_tree resource set gpu-node-1 --group a5 --status idle
+python3 -m task_tree resource set gpu-node-9 --group a5 --status excluded --note "colleague reserved"
+python3 -m task_tree dispatch --group a5
+python3 -m task_tree handle T-2 --handle-id exp-1 --label "Run A" --resource gpu-node-1
+
+# Mechanical Periodic Self-Audit Gate (v0.2.0)
+python3 -m task_tree audit configure --every-n-done 5 --every-hours 12 \
+  --dim "1. Goal alignment" --dim "2. Ablation fairness" --dim "3. Code hygiene"
+python3 -m task_tree audit spawn
+python3 -m task_tree audit complete T-9 --checks-json checks.json --report audits/r1.md
+
+# Native Antigravity hooks.json Adapter (SessionStart / PreInvocation / PreToolUse)
+python3 -m task_tree --root /path/to/workspace hook-emit --event SessionStart
+
+# Bidirectional steveyegge/beads Interop
 python3 -m task_tree beads-import .beads/issues.jsonl
 python3 -m task_tree beads-export .beads/issues.jsonl
 
