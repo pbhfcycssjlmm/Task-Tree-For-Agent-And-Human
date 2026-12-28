@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -989,6 +992,127 @@ class TaskTreeEngine:
                     },
                 )
             return {"pruned_frames": pruned_frames, "dropped_notes": dropped_notes, "reaped_handles": reaped_handles}
+
+    # --- Generic 0-Token Event Watcher (`tt watch`) ------------------------
+
+    @staticmethod
+    def alert_fingerprint(text: str) -> str:
+        """Compute a stable 16-hex SHA-256 fingerprint (ignoring per-minute age ticks)."""
+        normalized = re.sub(r"\(\d+m\)", "(Nm)", text.strip())
+        return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+
+    def collect_watch_alerts(
+        self,
+        *,
+        extra_alert_cmd: str = "",
+        default_lease_minutes: float = 45.0,
+        orphan_minutes: float = 30.0,
+        check_pids: bool = True,
+    ) -> list[str]:
+        """Collect concise domain-agnostic alerts (inbox, dead PID, stale/orphan, optional hook)."""
+        alerts: list[str] = []
+        unread = self.list_human_notes(unread_only=True)
+        if unread:
+            preview = "; ".join(f"[{n.note_id}@{n.node_id or 'ROOT'}] {n.text[:60]}" for n in unread[:2])
+            extra_cnt = f" (+{len(unread) - 2} more)" if len(unread) > 2 else ""
+            alerts.append(f"- Unread Human Inbox ({len(unread)}): {preview}{extra_cnt}")
+        health = self.audit_health(
+            orphan_minutes=orphan_minutes,
+            default_lease_minutes=default_lease_minutes,
+            check_pids=check_pids,
+        )
+        dead_pids = [it for it in health["issues"] if it.get("code") == "DEAD_PID_HANDLE"]
+        if dead_pids:
+            parts = [f"{it['node_id']}:{it.get('handle_id', '?')}(pid={it.get('pid', '?')})" for it in dead_pids[:4]]
+            extra = f" (+{len(dead_pids) - 4} more)" if len(dead_pids) > 4 else ""
+            alerts.append(f"- DEAD_PID_HANDLE ({len(dead_pids)}): {', '.join(parts)}{extra} — run `tt doctor --fix`")
+        stale = [it for it in health["issues"] if it.get("code") == "STALE_HANDLE"]
+        if stale:
+            parts = [
+                f"{it['node_id']}:{it.get('handle_id', '?')}({int(round(it['stale_minutes']))}m)"
+                if "stale_minutes" in it else f"{it['node_id']}:{it.get('handle_id', '?')}"
+                for it in stale[:4]
+            ]
+            extra = f" (+{len(stale) - 4} more)" if len(stale) > 4 else ""
+            alerts.append(f"- STALE_HANDLE ({len(stale)}): {', '.join(parts)}{extra}")
+        orphans = [it for it in health["issues"] if it.get("code") == "ORPHAN_ACTIVE_TASK"]
+        if orphans:
+            parts = [
+                f"{it['node_id']}({int(round(it['stale_minutes']))}m)" if "stale_minutes" in it else it["node_id"]
+                for it in orphans[:4]
+            ]
+            extra = f" (+{len(orphans) - 4} more)" if len(orphans) > 4 else ""
+            alerts.append(f"- ORPHAN_ACTIVE_TASK ({len(orphans)}): {', '.join(parts)}{extra}")
+        cmd = (extra_alert_cmd or "").strip()
+        if cmd:
+            try:
+                res = subprocess.run(
+                    cmd,
+                    shell=True,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                extra_out = (res.stdout or "").strip()
+                if extra_out:
+                    for ln in extra_out.splitlines():
+                        s = ln.strip()
+                        if s and s not in alerts:
+                            alerts.append(s)
+            except Exception as exc:
+                alerts.append(f"- EXTRA_ALERT_CMD_ERROR: {exc}")
+        return alerts
+
+    def watch_alerts(
+        self,
+        *,
+        interval: float = 30.0,
+        max_seconds: float = 1200.0,
+        extra_alert_cmd: str = "",
+        ignore_fingerprint: str = "",
+        default_lease_minutes: float = 45.0,
+        orphan_minutes: float = 30.0,
+        check_pids: bool = True,
+    ) -> dict[str, Any]:
+        """Block at 0 LLM tokens until a new alert arrives or `max_seconds` expires (WATCH_REARM)."""
+        ignore_fp = (ignore_fingerprint or "").strip()
+        poll_interval = max(0.05, float(interval))
+        deadline = time.monotonic() + max(0.0, float(max_seconds))
+        stop_flag = [False]
+        is_main = threading.current_thread() is threading.main_thread()
+        prev_handlers: dict[int, Any] = {}
+
+        def _on_stop(_signum: int, _frame: Any) -> None:
+            stop_flag[0] = True
+
+        if is_main:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _on_stop)
+        try:
+            while not stop_flag[0]:
+                alerts = self.collect_watch_alerts(
+                    extra_alert_cmd=extra_alert_cmd,
+                    default_lease_minutes=default_lease_minutes,
+                    orphan_minutes=orphan_minutes,
+                    check_pids=check_pids,
+                )
+                if alerts:
+                    text = "[Task-Tree Watch Alert]\n" + "\n".join(alerts)
+                    fp = self.alert_fingerprint(text)
+                    if not ignore_fp or fp != ignore_fp:
+                        return {"triggered": True, "fingerprint": fp, "text": text, "alerts": alerts}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(poll_interval, remaining))
+        finally:
+            if is_main:
+                for sig, prev in prev_handlers.items():
+                    signal.signal(sig, prev)
+        return {"triggered": False, "fingerprint": "", "text": "WATCH_REARM", "alerts": []}
 
     # --- Compaction-Proof Resume Packet & Views ----------------------------
 

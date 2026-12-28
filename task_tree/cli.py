@@ -135,6 +135,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--orphan-minutes", type=float, default=30.0)
     p.add_argument("--json", action="store_true", dest="as_json")
 
+    p = sub.add_parser("watch", help="Block at 0 LLM tokens until inbox/liveness/extra alerts fire or max-seconds elapses")
+    p.add_argument("--interval", type=float, default=30.0, help="Poll interval in seconds (default: 30)")
+    p.add_argument("--max-seconds", type=float, default=1200.0, help="Max wait before printing WATCH_REARM (default: 1200)")
+    p.add_argument("--extra-alert-cmd", default="", help="Optional external alert command whose non-empty stdout wakes the watcher")
+    p.add_argument("--ignore-fingerprint", default="", help="Ignore alerts matching this 16-char SHA-256 fingerprint")
+    p.add_argument("--default-lease-minutes", type=float, default=45.0)
+    p.add_argument("--orphan-minutes", type=float, default=30.0)
+    p.add_argument("--no-check-pids", action="store_true")
+
     p = sub.add_parser("resume", help="Print compaction-proof recovery summary (<600 tokens)")
     p.add_argument("--json", action="store_true", dest="as_json")
 
@@ -303,6 +312,22 @@ def main(argv: list[str] | None = None) -> int:
             for it in rep["issues"]:
                 print(f"  [{it['severity'].upper()}] {it['code']}: {it['message']}")
         return 0 if rep["ok"] else 1
+    elif args.cmd == "watch":
+        res = eng.watch_alerts(
+            interval=args.interval,
+            max_seconds=args.max_seconds,
+            extra_alert_cmd=args.extra_alert_cmd,
+            ignore_fingerprint=args.ignore_fingerprint,
+            default_lease_minutes=args.default_lease_minutes,
+            orphan_minutes=args.orphan_minutes,
+            check_pids=not args.no_check_pids,
+        )
+        if res["triggered"]:
+            print(res["text"], flush=True)
+            print(f"FINGERPRINT={res['fingerprint']}", flush=True)
+        else:
+            print("WATCH_REARM", flush=True)
+        return 0
     elif args.cmd == "resume":
         print(json.dumps(eng.build_resume_packet(), indent=2, ensure_ascii=False) if args.as_json else eng.render_resume_markdown())
     elif args.cmd == "tree":

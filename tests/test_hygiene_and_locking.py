@@ -361,6 +361,55 @@ class TestHygieneAndLocking(unittest.TestCase):
         h_ref = self.store.load().nodes[n_lease.id].async_handles[0]
         self.assertEqual((h_ref.pid, h_ref.lease_minutes, h_ref.heartbeat_file), (os.getpid(), 30, str(hb_live)))
 
+    def test_tt_watch_rearm_hit_extra_cmd_and_ignore_fingerprint(self) -> None:
+        # 1. Clean tree -> WATCH_REARM after max-seconds
+        self.eng.add_node("Healthy", claim_handle_id="h-ok", claim_label="Live", claim_pid=os.getpid())
+        buf_rearm = io.StringIO()
+        with redirect_stdout(buf_rearm):
+            rc1 = cli_main(["--root", str(self.root), "watch", "--interval", "0.05", "--max-seconds", "0.15"])
+        self.assertEqual(rc1, 0)
+        self.assertEqual(buf_rearm.getvalue().strip(), "WATCH_REARM")
+
+        # 2. Unread inbox + dead PID -> immediate alert + FINGERPRINT=<16-hex>
+        short = subprocess.Popen([sys.executable, "-c", "pass"])
+        short.wait(timeout=5)
+        n_dead = self.eng.add_node("Dead Leaf", claim_handle_id="h-dead", claim_label="Crashed", claim_pid=short.pid)
+        self.eng.add_human_note(n_dead.id, "Please check crashed worker", action="comment")
+
+        buf_hit = io.StringIO()
+        with redirect_stdout(buf_hit):
+            rc2 = cli_main(["--root", str(self.root), "watch", "--interval", "0.05", "--max-seconds", "2"])
+        self.assertEqual(rc2, 0)
+        out2 = buf_hit.getvalue()
+        self.assertIn("Unread Human Inbox (1)", out2)
+        self.assertIn("DEAD_PID_HANDLE (1)", out2)
+        self.assertIn("ORPHAN_ACTIVE_TASK (1)", out2)
+        fp = [ln.split("=", 1)[1] for ln in out2.splitlines() if ln.startswith("FINGERPRINT=")][0]
+        self.assertEqual(len(fp), 16)
+
+        # 3. Ignoring current fingerprint -> WATCH_REARM
+        buf_ign = io.StringIO()
+        with redirect_stdout(buf_ign):
+            rc3 = cli_main([
+                "--root", str(self.root), "watch",
+                "--interval", "0.05", "--max-seconds", "0.15", "--ignore-fingerprint", fp,
+            ])
+        self.assertEqual(rc3, 0)
+        self.assertEqual(buf_ign.getvalue().strip(), "WATCH_REARM")
+
+        # 4. --extra-alert-cmd changes alert payload -> wakes immediately even with previous ignore fp
+        buf_ext = io.StringIO()
+        with redirect_stdout(buf_ext):
+            rc4 = cli_main([
+                "--root", str(self.root), "watch",
+                "--interval", "0.05", "--max-seconds", "2", "--ignore-fingerprint", fp,
+                "--extra-alert-cmd", "echo '- EXTERNAL_EVENT: new relay arrived'",
+            ])
+        self.assertEqual(rc4, 0)
+        self.assertIn("EXTERNAL_EVENT: new relay arrived", buf_ext.getvalue())
+        fp4 = [ln.split("=", 1)[1] for ln in buf_ext.getvalue().splitlines() if ln.startswith("FINGERPRINT=")][0]
+        self.assertNotEqual(fp4, fp)
+
 
 if __name__ == "__main__":
     unittest.main()
