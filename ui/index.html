@@ -25,6 +25,14 @@
     <div class="top-stats" id="top-stats" aria-label="任务状态汇总"></div>
   </header>
 
+  <div class="ui-update-bar" id="ui-update-bar" role="alert" hidden>
+    <span class="ui-update-msg">检测到任务树页面已更新，是否立即刷新？（取消则保留当前批注，提交后自动刷新）</span>
+    <div class="ui-update-actions">
+      <button type="button" class="primary-btn ui-update-btn" id="btn-reload-now">立即刷新</button>
+      <button type="button" class="act-btn" id="btn-reload-later">取消</button>
+    </div>
+  </div>
+
   <section class="telemetry-ribbon" id="telemetry-ribbon" aria-label="实时态势概览">
     <div class="ribbon-track" id="ribbon-track">
       <div class="ribbon-tile ribbon-focus" id="ribbon-focus" role="button" tabindex="0" data-ribbon-action="focus">

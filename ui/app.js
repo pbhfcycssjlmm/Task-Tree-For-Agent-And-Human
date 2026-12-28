@@ -55,6 +55,11 @@
 
   let payload = null;
   let lastRenderedSig = '';
+  let initialUiVersion = null;
+  let latestUiVersion = null;
+  let dismissedUiVersion = null;
+  let pendingUiReload = false;
+  let reloading = false;
   let selectedId = null;
   let activeTab = 'detail';
   let statusFilter = loadSavedFilter();
@@ -70,6 +75,38 @@
   }
   function isTerminal(n) { return Boolean(n && DONE_STATUSES.has(n.status)); }
 
+  function hasDraftInput() {
+    const el = document.getElementById('inbox-text');
+    return Boolean(el && (el.value || '').trim());
+  }
+
+  function triggerReload() {
+    if (reloading) return;
+    reloading = true;
+    window.location.reload();
+  }
+
+  function checkUiVersion(ver) {
+    if (isStatic || !ver || reloading) return false;
+    if (!initialUiVersion) {
+      initialUiVersion = ver;
+      latestUiVersion = ver;
+      return false;
+    }
+    latestUiVersion = ver;
+    if (ver === initialUiVersion) return false;
+    pendingUiReload = true;
+    if (!hasDraftInput()) {
+      triggerReload();
+      return true;
+    }
+    if (dismissedUiVersion !== ver) {
+      const bar = document.getElementById('ui-update-bar');
+      if (bar) bar.hidden = false;
+    }
+    return false;
+  }
+
   async function loadData(force) {
     if (isStatic) {
       payload = window.__TASKTREE_SNAPSHOT__;
@@ -80,6 +117,7 @@
       const r = await fetch('/api/tree', { cache: 'no-store' });
       if (!r.ok) return;
       const next = await r.json();
+      if (checkUiVersion(next.ui_version)) return;
       const t = next.tree || {};
       const inboxSig = (t.human_inbox || []).map(x => `${x.note_id}:${x.acked ? 1 : 0}`).join(',');
       const sig = `${t.updated_at || ''}|${t.active_node_id || ''}|${inboxSig}|${JSON.stringify(t.extensions || {})}`;
@@ -782,6 +820,14 @@
   });
 
   document.getElementById('btn-refresh').addEventListener('click', () => loadData(true));
+  const btnReloadNow = document.getElementById('btn-reload-now');
+  if (btnReloadNow) btnReloadNow.addEventListener('click', () => triggerReload());
+  const btnReloadLater = document.getElementById('btn-reload-later');
+  if (btnReloadLater) btnReloadLater.addEventListener('click', () => {
+    dismissedUiVersion = latestUiVersion;
+    const bar = document.getElementById('ui-update-bar');
+    if (bar) bar.hidden = true;
+  });
 
   document.getElementById('inbox-form').addEventListener('submit', async e => {
     e.preventDefault();
@@ -799,6 +845,10 @@
         textEl.value = '';
         msg.className = 'form-msg';
         msg.textContent = `已写入 ${res.note_id}，Agent 下一轮将自动读取`;
+        if (pendingUiReload) {
+          triggerReload();
+          return;
+        }
         await loadData(true);
       } else {
         msg.className = 'form-msg err';
@@ -813,5 +863,11 @@
   syncFilterTabs(null);
   switchTab(activeTab);
   loadData();
-  if (!isStatic) setInterval(loadData, 2000);
+  if (!isStatic) {
+    setInterval(loadData, 2000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') loadData(false);
+    });
+    window.addEventListener('focus', () => loadData(false));
+  }
 })();

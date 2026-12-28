@@ -13,7 +13,7 @@ from pathlib import Path
 from task_tree.beads_adapter import export_beads_jsonl, import_beads_jsonl
 from task_tree.engine import TaskTreeEngine
 from task_tree.mcp_server import handle_rpc
-from task_tree.server import export_static_html, make_handler
+from task_tree.server import compute_ui_version, export_static_html, make_handler
 from task_tree.store import TreeStore
 
 
@@ -68,6 +68,7 @@ class TestBeadsMcpAndServer(unittest.TestCase):
         snap = export_static_html(self.store, self.root / "snapshot.html")
         txt = snap.read_text(encoding="utf-8")
         self.assertIn("__TASKTREE_SNAPSHOT__", txt)
+        self.assertNotIn('"ui_version"', txt)
         self.assertIn("Primary Track", txt)
         self.assertIn("Finished History", txt)
         self.assertIn('class="flt-btn active" data-st="active"', txt)
@@ -101,6 +102,11 @@ class TestBeadsMcpAndServer(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/tree", timeout=5) as r:
                 data = json.loads(r.read().decode())
             self.assertEqual(data["tree"]["active_node_id"], n1.id)
+            self.assertIn("ui_version", data)
+            self.assertEqual(len(data["ui_version"]), 12)
+            self.assertEqual(data["ui_version"], compute_ui_version())
+            self.assertIn("checkUiVersion", app_js)
+            self.assertIn('id="ui-update-bar"', index_html)
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/inbox",
                 data=json.dumps({"node_id": n1.id, "text": "Check MME next", "action": "comment"}).encode(),

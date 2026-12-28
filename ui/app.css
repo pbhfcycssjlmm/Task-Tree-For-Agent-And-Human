@@ -71,6 +71,15 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .stat-dot.s-blocked { background: var(--err-dot); }
 .stat-dot.s-done { background: var(--ok-dot); }
 /* Horizontal Telemetry Ribbon */
+.ui-update-bar {
+  flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap; padding: 8px 18px;
+  background: var(--warn-soft); border-bottom: 1px solid var(--warn-border);
+  color: #78350f; font-size: 12.5px; font-weight: 550;
+}
+.ui-update-bar[hidden] { display: none; }
+.ui-update-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.ui-update-btn { padding: 4px 11px; font-size: 12px; }
 .telemetry-ribbon {
   flex: 0 0 auto; background: var(--surface-subtle); border-bottom: 1px solid var(--border);
   padding: 8px 18px;

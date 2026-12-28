@@ -2,6 +2,7 @@
 """Zero-dependency stdlib HTTP server + single-file static HTML exporter."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -16,25 +17,42 @@ from .engine import TaskTreeEngine
 from .store import TreeStore
 
 UI_DIR = Path(__file__).resolve().parent.parent / "ui"
+_UI_ASSET_FILES = ("index.html", "app.css", "app.js")
 
 
-def build_ui_payload(store: TreeStore) -> dict[str, Any]:
+def compute_ui_version(ui_dir: Path = UI_DIR) -> str:
+    """Compute a lightweight 12-hex-char fingerprint of frontend UI assets."""
+    h = hashlib.sha256()
+    for name in _UI_ASSET_FILES:
+        p = ui_dir / name
+        if p.is_file():
+            h.update(name.encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest()[:12]
+
+
+def build_ui_payload(store: TreeStore, *, include_ui_version: bool = True) -> dict[str, Any]:
     eng = TaskTreeEngine(store)
     doc = store.load()
     d = doc.to_dict()
     rollups = {nid: eng.rollup_progress(doc, nid) for nid in doc.nodes}
-    return {
+    payload: dict[str, Any] = {
         "mode": "live",
         "tree": d,
         "rollups": rollups,
         "resume": eng.build_resume_packet(),
         "events": store.recent_events(40),
     }
+    if include_ui_version:
+        payload["ui_version"] = compute_ui_version()
+    return payload
 
 
 def export_static_html(store: TreeStore, output_path: Path | str) -> Path:
     """Export a single self-contained HTML snapshot (zero server, works via file:// or GitHub Pages)."""
-    payload = build_ui_payload(store)
+    payload = build_ui_payload(store, include_ui_version=False)
     payload["mode"] = "static"
     html = (UI_DIR / "index.html").read_text(encoding="utf-8")
     css = (UI_DIR / "app.css").read_text(encoding="utf-8")

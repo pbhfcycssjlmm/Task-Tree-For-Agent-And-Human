@@ -410,6 +410,67 @@ class TestHygieneAndLocking(unittest.TestCase):
         fp4 = [ln.split("=", 1)[1] for ln in buf_ext.getvalue().splitlines() if ln.startswith("FINGERPRINT=")][0]
         self.assertNotEqual(fp4, fp)
 
+    def test_win32_is_pid_alive_uses_openprocess_without_os_kill(self) -> None:
+        import ctypes
+        import sys
+        from unittest import mock
+
+        closed: list[int] = []
+
+        class _Fn:
+            def __init__(self, fn: object) -> None:
+                self._fn = fn
+                self.argtypes: object = None
+                self.restype: object = None
+
+            def __call__(self, *args: object) -> object:
+                return self._fn(*args)  # type: ignore[operator]
+
+        class _FakeKernel32:
+            def __init__(self, handle: int, exit_code: int, get_ok: int = 1) -> None:
+                def _open(access: int, inherit: bool, pid: int) -> int:
+                    assert access == 0x1000
+                    assert inherit is False
+                    return handle
+
+                def _get_exit(h: int, code_ptr: object) -> int:
+                    code_ptr._obj.value = exit_code  # type: ignore[attr-defined]
+                    return get_ok
+
+                def _close(h: int) -> int:
+                    closed.append(h)
+                    return 1
+
+                self.OpenProcess = _Fn(_open)
+                self.GetExitCodeProcess = _Fn(_get_exit)
+                self.CloseHandle = _Fn(_close)
+
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(
+            os, "kill", side_effect=AssertionError("os.kill must never be called on win32")
+        ):
+            # 1. Running process (64-bit HANDLE > 2^31, STILL_ACTIVE == 259) -> True + CloseHandle + argtypes/restype
+            k1 = _FakeKernel32(0x1_0000_0065, 259)
+            with mock.patch.object(ctypes, "WinDLL", return_value=k1, create=True):
+                self.assertTrue(TaskTreeEngine._is_pid_alive(12345))
+            self.assertEqual(closed[-1], 0x1_0000_0065)
+            self.assertIs(k1.OpenProcess.restype, ctypes.c_void_p)
+            self.assertEqual(k1.CloseHandle.argtypes, [ctypes.c_void_p])
+
+            # 2. Exited process (exit_code == 0) -> False + CloseHandle
+            with mock.patch.object(ctypes, "WinDLL", return_value=_FakeKernel32(102, 0), create=True):
+                self.assertFalse(TaskTreeEngine._is_pid_alive(12345))
+            self.assertEqual(closed[-1], 102)
+
+            # 3. OpenProcess denied (ERROR_ACCESS_DENIED == 5) -> True (alive, privileged)
+            with mock.patch.object(ctypes, "WinDLL", return_value=_FakeKernel32(0, 0), create=True), \
+                 mock.patch.object(ctypes, "get_last_error", return_value=5, create=True):
+                self.assertTrue(TaskTreeEngine._is_pid_alive(12345))
+
+            # 4. OpenProcess invalid param (87) -> False (dead/non-existent)
+            with mock.patch.object(ctypes, "WinDLL", return_value=_FakeKernel32(0, 0), create=True), \
+                 mock.patch.object(ctypes, "get_last_error", return_value=87, create=True):
+                self.assertFalse(TaskTreeEngine._is_pid_alive(12345))
+
 
 if __name__ == "__main__":
     unittest.main()
