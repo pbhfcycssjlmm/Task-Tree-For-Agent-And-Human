@@ -36,6 +36,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--depends-on", action="append", default=[])
     p.add_argument("--tag", action="append", default=[])
     p.add_argument("--meta", action="append", default=[], help="Generic metadata key=value (repeatable)")
+    p.add_argument("--claim-handle-id", default=None, help="Atomically mark the new node in_progress and attach a running handle")
+    p.add_argument("--claim-kind", default=None, help="Handle kind used with --claim-handle-id (default: experiment)")
+    p.add_argument("--claim-label", default="", help="Handle label used with --claim-handle-id (default: node title)")
+    p.add_argument("--claim-ref", default="", help="Optional handle ref used with --claim-handle-id")
+
+    p = sub.add_parser("claim", help="Atomically mark a node in_progress and attach/update a running handle")
+    p.add_argument("node_id")
+    p.add_argument("--handle-id", required=True)
+    p.add_argument("--kind", default="experiment")
+    p.add_argument("--label", required=True)
+    p.add_argument("--ref", default="")
 
     p = sub.add_parser("check", help="Update a structured checklist item on a node")
     p.add_argument("node_id")
@@ -96,9 +107,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ack", default="")
     p.add_argument("--unread", action="store_true", help="When listing, show only unread notes")
 
-    p = sub.add_parser("doctor", help="Audit Task-Tree structural health (stale stack, zombie handles, empty notes)")
+    p = sub.add_parser("doctor", help="Audit Task-Tree structural health (stale stack, zombie handles, orphan active leaves, empty notes)")
     p.add_argument("--fix", action="store_true", help="Auto-repair safe structural issues (prune terminal stack frames & empty acked notes)")
     p.add_argument("--max-handle-age-hours", type=float, default=6.0)
+    p.add_argument("--orphan-minutes", type=float, default=30.0)
     p.add_argument("--json", action="store_true", dest="as_json")
 
     p = sub.add_parser("resume", help="Print compaction-proof recovery summary (<600 tokens)")
@@ -128,7 +140,8 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     store = TreeStore(Path(args.root))
     if args.cmd == "init":
         store.init(args.project, args.description, force=args.force)
@@ -136,13 +149,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     eng = TaskTreeEngine(store)
     if args.cmd == "add":
+        if not args.claim_handle_id and (args.claim_kind or args.claim_label or args.claim_ref):
+            parser.error("--claim-kind/--claim-label/--claim-ref require --claim-handle-id")
         meta = dict(x.split("=", 1) for x in args.meta if "=" in x)
         n = eng.add_node(
             args.title, parent_id=args.parent, node_id=args.node_id, priority=args.priority,
             owner=args.owner, summary=args.summary, acceptance_criteria=args.criteria,
             checklist=args.check_item, depends_on=args.depends_on, tags=args.tag, metadata=meta,
+            claim_handle_id=args.claim_handle_id, claim_kind=args.claim_kind or "experiment",
+            claim_label=args.claim_label, claim_ref=args.claim_ref,
         )
-        print(f"Added {n.id}: {n.title}")
+        suffix = f" [claimed: {args.claim_handle_id}]" if args.claim_handle_id else ""
+        print(f"Added {n.id}: {n.title}{suffix}")
+    elif args.cmd == "claim":
+        n = eng.claim_node(args.node_id, args.handle_id, args.kind, args.label, args.ref)
+        print(f"Claimed {n.id} -> in_progress with handle {args.handle_id}")
     elif args.cmd == "check":
         it = eng.update_check_item(args.node_id, args.item_key, status=args.status, note=args.note)
         print(f"Checked {args.node_id}.{it.key} -> {it.status}")
@@ -202,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"- [{n.note_id}] ({st}, {n.action}) on {n.node_id or 'ROOT'}: {n.text}")
     elif args.cmd == "doctor":
         repaired = eng.repair_health() if args.fix else None
-        rep = eng.audit_health(max_handle_age_hours=args.max_handle_age_hours)
+        rep = eng.audit_health(max_handle_age_hours=args.max_handle_age_hours, orphan_minutes=args.orphan_minutes)
         if repaired is not None:
             rep["repaired"] = repaired
         if args.as_json:

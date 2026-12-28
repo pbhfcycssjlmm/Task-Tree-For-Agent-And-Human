@@ -129,6 +129,82 @@ class TestHygieneAndLocking(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(len(self.store.load().nodes), 12)
 
+    def test_atomic_claim_and_add_with_claim_cli(self) -> None:
+        focus = self.eng.add_node("Primary Focus", priority="P0")
+        self.eng.push_focus(focus.id, reason="keep focus intact")
+        # Plain tt add stays safely pending
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["--root", str(self.root), "add", "Pending Leaf", "--tag", "track:alpha"])
+        self.assertEqual(rc, 0)
+        doc = self.store.load()
+        pending_id = [n.id for n in doc.nodes.values() if n.title == "Pending Leaf"][0]
+        self.assertEqual(doc.nodes[pending_id].status, "pending")
+        self.assertEqual(doc.nodes[pending_id].async_handles, [])
+
+        # tt claim atomically sets in_progress + running handle without clobbering focus
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = cli_main([
+                "--root", str(self.root), "claim", pending_id,
+                "--handle-id", "job-alpha-1", "--kind", "experiment", "--label", "Alpha Run", "--ref", "PID=123",
+            ])
+        self.assertEqual(rc2, 0)
+        doc2 = self.store.load()
+        self.assertEqual(doc2.nodes[pending_id].status, "in_progress")
+        self.assertEqual(len(doc2.nodes[pending_id].async_handles), 1)
+        self.assertEqual(doc2.nodes[pending_id].async_handles[0].status, "running")
+        self.assertEqual(doc2.active_node_id, focus.id)
+
+        # tt add --claim-handle-id atomically creates in_progress node with running handle
+        buf3 = io.StringIO()
+        with redirect_stdout(buf3):
+            rc3 = cli_main([
+                "--root", str(self.root), "add", "Claimed On Create",
+                "--claim-handle-id", "job-beta-1", "--claim-kind", "experiment",
+                "--claim-label", "Beta Run", "--claim-ref", "worker-2",
+            ])
+        self.assertEqual(rc3, 0)
+        doc3 = self.store.load()
+        claimed = [n for n in doc3.nodes.values() if n.title == "Claimed On Create"][0]
+        self.assertEqual(claimed.status, "in_progress")
+        self.assertEqual(claimed.async_handles[0].handle_id, "job-beta-1")
+        self.assertEqual(claimed.async_handles[0].status, "running")
+        self.assertEqual(doc3.active_node_id, focus.id)
+
+        # Cannot claim terminal node
+        self.eng.complete_node(claimed.id, evidence="done")
+        with self.assertRaises(ValueError):
+            self.eng.claim_node(claimed.id, "job-again", "experiment", "retry")
+
+    def test_doctor_detects_orphan_active_task_fresh_and_stale(self) -> None:
+        parent = self.eng.add_node("Parent Track", priority="P0")
+        self.eng.update_node(parent.id, status="in_progress")
+        fresh_orphan = self.eng.add_node("Fresh Unclaimed Leaf", parent_id=parent.id)
+        self.eng.update_node(fresh_orphan.id, status="in_progress")
+        stale_orphan = self.eng.add_node("Stale Unclaimed Leaf", parent_id=parent.id)
+        self.eng.update_node(stale_orphan.id, status="in_progress")
+        self.eng.upsert_handle(stale_orphan.id, "old-h", "experiment", "finished", status="done")
+        healthy = self.eng.add_node("Claimed Leaf", parent_id=parent.id, claim_handle_id="live-h", claim_label="Running")
+
+        # Backdate stale_orphan updated_at by 90 minutes
+        doc = self.store.load()
+        doc.nodes[stale_orphan.id].updated_at = "2020-01-01T00:00:00Z"
+        self.store.save(doc)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["--root", str(self.root), "doctor", "--orphan-minutes", "30", "--json"])
+        self.assertEqual(rc, 0)
+        rep = json.loads(buf.getvalue())
+        orphans = {it["node_id"]: it for it in rep["issues"] if it["code"] == "ORPHAN_ACTIVE_TASK"}
+        self.assertNotIn(parent.id, orphans)
+        self.assertNotIn(healthy.id, orphans)
+        self.assertIn(fresh_orphan.id, orphans)
+        self.assertNotIn("stale_minutes", orphans[fresh_orphan.id])
+        self.assertIn(stale_orphan.id, orphans)
+        self.assertGreater(orphans[stale_orphan.id]["stale_minutes"], 30.0)
+
 
 if __name__ == "__main__":
     unittest.main()

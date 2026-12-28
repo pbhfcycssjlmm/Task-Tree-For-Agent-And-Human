@@ -166,6 +166,10 @@ class TaskTreeEngine:
         tags: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
         status: str = "pending",
+        claim_handle_id: str | None = None,
+        claim_kind: str = "experiment",
+        claim_label: str = "",
+        claim_ref: str = "",
     ) -> TaskNode:
         with self.store.lock():
             doc = self.store.load()
@@ -182,6 +186,9 @@ class TaskTreeEngine:
             for dep in deps:
                 if dep not in doc.nodes:
                     raise KeyError(f"Dependency {dep!r} not found")
+            hid = (claim_handle_id or "").strip()
+            if hid and status in TERMINAL_STATUSES:
+                raise ValueError(f"Cannot claim node created with terminal status {status!r}")
             items: list[CheckItem] = []
             for idx, raw in enumerate(checklist or [], 1):
                 if isinstance(raw, dict):
@@ -195,11 +202,24 @@ class TaskTreeEngine:
                         items.append(CheckItem(key=k.strip(), label=lbl.strip()))
                     else:
                         items.append(CheckItem(key=f"C-{idx}", label=s))
+            effective_status = "in_progress" if hid else status
+            handles: list[AsyncHandle] = []
+            hkind = claim_kind.strip() or "experiment"
+            if hid:
+                handles.append(
+                    AsyncHandle(
+                        handle_id=hid,
+                        kind=hkind,
+                        label=claim_label.strip() or title.strip(),
+                        status="running",
+                        ref=claim_ref.strip(),
+                    )
+                )
             node = TaskNode(
                 id=nid,
                 title=title.strip(),
                 parent_id=parent_id,
-                status=status,
+                status=effective_status,
                 priority=priority,
                 owner=owner,
                 summary=summary.strip(),
@@ -208,6 +228,7 @@ class TaskTreeEngine:
                 depends_on=deps,
                 tags=[t.strip() for t in (tags or []) if t.strip()],
                 metadata=dict(metadata or {}),
+                async_handles=handles,
             )
             doc.nodes[nid] = node
             doc.next_seq += 1
@@ -223,7 +244,10 @@ class TaskTreeEngine:
                 doc.active_node_id = nid
                 doc.focus_stack = [f for f in doc.focus_stack if f.node_id != nid]
                 doc.focus_stack.append(FocusFrame(node_id=nid, reason="started", preempted_node_id=prev_id or ""))
-            self.store.save(doc, event={"type": "add", "node_id": nid, "parent_id": parent_id, "title": node.title})
+            evt: dict[str, Any] = {"type": "add_claim" if hid else "add", "node_id": nid, "parent_id": parent_id, "title": node.title}
+            if hid:
+                evt.update({"handle_id": hid, "kind": hkind})
+            self.store.save(doc, event=evt)
             return node
 
     def update_check_item(self, node_id: str, item_key: str, *, status: str, note: str = "") -> CheckItem:
@@ -269,6 +293,7 @@ class TaskTreeEngine:
         status: str | None = None,
         blocked_reason: str | None = None,
         parent_id: str | None = None,
+        add_tags: list[str] | None = None,
     ) -> TaskNode:
         with self.store.lock():
             doc = self.store.load()
@@ -297,6 +322,11 @@ class TaskTreeEngine:
                 if node_id in [x.id for x in self.lineage_of(doc, parent_id)]:
                     raise ValueError("Reparenting would create a tree cycle")
                 node.parent_id = parent_id
+            if add_tags:
+                for t in add_tags:
+                    ts = t.strip()
+                    if ts and ts not in node.tags:
+                        node.tags.append(ts)
             node.updated_at = utc_now()
             self.store.save(doc, event={"type": "update", "node_id": node_id, "status": node.status, "priority": node.priority})
             return node
@@ -445,6 +475,46 @@ class TaskTreeEngine:
             self.store.save(doc, event={"type": "done", "node_id": node_id, "evidence": evidence[:120], "ref": ref})
             return node
 
+    def claim_node(
+        self,
+        node_id: str,
+        handle_id: str,
+        kind: str,
+        label: str,
+        ref: str = "",
+    ) -> TaskNode:
+        """Atomically mark a node in_progress and attach/refresh a running async handle."""
+        hid = handle_id.strip()
+        hkind = kind.strip() or "job"
+        hlabel = label.strip()
+        href = ref.strip()
+        if not hid:
+            raise ValueError("handle_id must be non-empty")
+        if not hlabel:
+            raise ValueError("label must be non-empty")
+        with self.store.lock():
+            doc = self.store.load()
+            node = self._require(doc, node_id)
+            if node.status in TERMINAL_STATUSES:
+                raise ValueError(f"Cannot claim terminal node {node_id} ({node.status})")
+            now = utc_now()
+            node.status = "in_progress"
+            node.blocked_reason = ""
+            node.updated_at = now
+            for h in node.async_handles:
+                if h.handle_id == hid:
+                    h.kind, h.label, h.status, h.ref, h.updated_at = hkind, hlabel, "running", href, now
+                    break
+            else:
+                node.async_handles.append(
+                    AsyncHandle(handle_id=hid, kind=hkind, label=hlabel, status="running", ref=href, updated_at=now)
+                )
+            self.store.save(
+                doc,
+                event={"type": "claim", "node_id": node_id, "handle_id": hid, "kind": hkind, "status": "running"},
+            )
+            return node
+
     def upsert_handle(
         self, node_id: str, handle_id: str, kind: str, label: str, *, status: str = "running", ref: str = ""
     ) -> AsyncHandle:
@@ -499,14 +569,16 @@ class TaskTreeEngine:
 
     # --- Structural Health Audit & Safe Repair (`tt doctor`) ---------------
 
-    def audit_health(self, *, max_handle_age_hours: float = 6.0) -> dict[str, Any]:
+    def audit_health(self, *, max_handle_age_hours: float = 6.0, orphan_minutes: float = 30.0) -> dict[str, Any]:
         """Mechanically inspect tree consistency, focus stack hygiene, handles & inbox."""
         doc = self.store.load()
         now = dt.datetime.now(dt.timezone.utc)
-        issues: list[dict[str, str]] = []
+        issues: list[dict[str, Any]] = []
 
-        def add_issue(severity: str, code: str, node_id: str, message: str) -> None:
-            issues.append({"severity": severity, "code": code, "node_id": node_id, "message": message})
+        def add_issue(severity: str, code: str, node_id: str, message: str, **extra: Any) -> None:
+            rec: dict[str, Any] = {"severity": severity, "code": code, "node_id": node_id, "message": message}
+            rec.update(extra)
+            issues.append(rec)
 
         if doc.active_node_id:
             act = doc.nodes.get(doc.active_node_id)
@@ -529,7 +601,8 @@ class TaskTreeEngine:
             elif f.node_id != doc.active_node_id and n.status == "in_progress":
                 add_issue("warning", "STACK_SUSPENDED_STILL_IN_PROGRESS", n.id, f"Non-active focus_stack frame {n.id} is still marked 'in_progress'.")
 
-        for n in doc.nodes.values():
+        parent_ids = {n.parent_id for n in doc.nodes.values() if n.parent_id}
+        for n in sorted(doc.nodes.values(), key=lambda x: x.id):
             if n.parent_id and n.parent_id not in doc.nodes:
                 add_issue("error", "DANGLING_PARENT", n.id, f"Node {n.id} references missing parent {n.parent_id}.")
             for dep in n.depends_on:
@@ -548,6 +621,30 @@ class TaskTreeEngine:
                             add_issue("warning", "STALE_RUNNING_HANDLE", n.id, f"Handle '{h.handle_id}' on {n.id} has not updated for {age_h:.1f}h (>{max_handle_age_hours:.1f}h).")
                     except ValueError:
                         pass
+            if n.status == "in_progress" and n.id not in parent_ids:
+                if not any(h.status == "running" for h in n.async_handles):
+                    age_min: float | None = None
+                    try:
+                        ut = dt.datetime.fromisoformat(n.updated_at.replace("Z", "+00:00"))
+                        age_min = max(0.0, (now - ut).total_seconds() / 60.0)
+                    except ValueError:
+                        age_min = None
+                    if age_min is not None and orphan_minutes >= 0 and age_min >= orphan_minutes:
+                        add_issue(
+                            "warning",
+                            "ORPHAN_ACTIVE_TASK",
+                            n.id,
+                            f"[STALE {age_min:.0f}m] Leaf node {n.id} is in_progress without any running handle; run `tt claim` or pause/done.",
+                            stale_minutes=round(age_min, 1),
+                        )
+                    else:
+                        age_s = f" ({age_min:.0f}m)" if age_min is not None else ""
+                        add_issue(
+                            "warning",
+                            "ORPHAN_ACTIVE_TASK",
+                            n.id,
+                            f"Leaf node {n.id} is in_progress without any running handle{age_s}; run `tt claim` or pause/done.",
+                        )
 
         for note in doc.human_inbox:
             if not note.text.strip():

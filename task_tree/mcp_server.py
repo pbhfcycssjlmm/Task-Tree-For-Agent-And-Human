@@ -20,7 +20,8 @@ TOOLS = [
     {"name": "tt_pop", "description": "Pop top of Focus Stack and resume the previously preempted task.", "inputSchema": {"type": "object", "properties": {"note": {"type": "string"}}}},
     {"name": "tt_checkpoint", "description": "Save a recovery checkpoint snapshot on a task node.", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}, "summary": {"type": "string"}, "next_action": {"type": "string"}}, "required": ["node_id", "summary"]}},
     {"name": "tt_done", "description": "Complete a node with verifiable evidence (enforces checklist & completion criteria gates).", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}, "evidence": {"type": "string"}, "ref": {"type": "string"}, "auto_pop": {"type": "boolean"}}, "required": ["node_id"]}},
-    {"name": "tt_doctor", "description": "Audit Task-Tree structural health (stale stack frames, zombie handles, empty notes).", "inputSchema": {"type": "object", "properties": {"fix": {"type": "boolean"}, "max_handle_age_hours": {"type": "number"}}}},
+    {"name": "tt_claim", "description": "Atomically mark a node in_progress and attach/update a running async handle.", "inputSchema": {"type": "object", "properties": {"node_id": {"type": "string"}, "handle_id": {"type": "string"}, "kind": {"type": "string"}, "label": {"type": "string"}, "ref": {"type": "string"}}, "required": ["node_id", "handle_id", "label"]}},
+    {"name": "tt_doctor", "description": "Audit Task-Tree structural health (stale stack frames, zombie handles, orphan active leaves, empty notes).", "inputSchema": {"type": "object", "properties": {"fix": {"type": "boolean"}, "max_handle_age_hours": {"type": "number"}, "orphan_minutes": {"type": "number"}}}},
     {"name": "tt_inbox_ack", "description": "Acknowledge a human note from the Human Inbox after acting on it.", "inputSchema": {"type": "object", "properties": {"note_id": {"type": "string"}}, "required": ["note_id"]}},
 ]
 
@@ -64,10 +65,13 @@ def handle_rpc(store: TreeStore, req: dict[str, Any]) -> dict[str, Any] | None:
             elif name == "tt_done":
                 n = eng.complete_node(args["node_id"], evidence=args.get("evidence", ""), ref=args.get("ref", ""), auto_pop=bool(args.get("auto_pop", False)))
                 out = f"COMPLETED: {n.id} ({n.title})"
+            elif name == "tt_claim":
+                n = eng.claim_node(args["node_id"], args["handle_id"], args.get("kind", "experiment"), args["label"], args.get("ref", ""))
+                out = f"CLAIMED: {n.id} ({args['handle_id']})"
             elif name == "tt_doctor":
                 if args.get("fix"):
                     eng.repair_health()
-                out = json.dumps(eng.audit_health(max_handle_age_hours=float(args.get("max_handle_age_hours") or 6.0)), indent=2, ensure_ascii=False)
+                out = json.dumps(eng.audit_health(max_handle_age_hours=float(args.get("max_handle_age_hours") or 6.0), orphan_minutes=float(args.get("orphan_minutes") if args.get("orphan_minutes") is not None else 30.0)), indent=2, ensure_ascii=False)
             elif name == "tt_inbox_ack":
                 n = eng.ack_human_note(args["note_id"])
                 out = f"ACKED_NOTE: {n.note_id}"
