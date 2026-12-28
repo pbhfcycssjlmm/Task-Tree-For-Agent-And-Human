@@ -8,13 +8,14 @@
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
 
   let payload = null;
+  let lastRenderedSig = '';
   let selectedId = null;
   let statusFilter = 'all';
   let searchQ = '';
   const collapsed = new Set();
   const isStatic = Boolean(window.__TASKTREE_SNAPSHOT__);
 
-  async function loadData() {
+  async function loadData(force) {
     if (isStatic) {
       payload = window.__TASKTREE_SNAPSHOT__;
       render();
@@ -23,7 +24,11 @@
     try {
       const r = await fetch('/api/tree', { cache: 'no-store' });
       if (!r.ok) return;
-      payload = await r.json();
+      const next = await r.json();
+      const sig = `${(next.tree || {}).updated_at || ''}|${((next.tree || {}).human_inbox || []).length}`;
+      if (!force && sig === lastRenderedSig) return;
+      lastRenderedSig = sig;
+      payload = next;
       render();
     } catch (_) {}
   }
