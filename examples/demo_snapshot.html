@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Task-Tree · Agent &amp; Human Live Board</title>
+<style>
+:root {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-alt: #f8fafc;
+  --border: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --ink: #0f172a;
+  --ink-muted: #475569;
+  --ink-soft: #64748b;
+  --accent: #1d4ed8;
+  --accent-bg: #eff6ff;
+  --ok: #15803d;
+  --ok-bg: #dcfce7;
+  --warn: #b45309;
+  --warn-bg: #fef3c7;
+  --err: #b91c1c;
+  --err-bg: #fee2e2;
+  --pause: #6d28d9;
+  --pause-bg: #f3e8ff;
+  --radius: 10px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.topbar {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 12px 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}
+.brand-wrap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.brand-title { font-size: 17px; font-weight: 700; letter-spacing: -0.01em; }
+.mode-pill {
+  font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+  background: var(--ok-bg); color: var(--ok); letter-spacing: 0.03em;
+}
+.mode-pill.static { background: #e2e8f0; color: #334155; }
+.meta-ts { font-size: 12px; color: var(--ink-soft); font-family: var(--mono); }
+.top-stats { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.stat-chip {
+  font-size: 12px; padding: 3px 9px; border-radius: 6px;
+  background: var(--surface-alt); border: 1px solid var(--border); color: var(--ink-muted);
+}
+.stat-chip strong { color: var(--ink); }
+.toolbar {
+  padding: 10px 20px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+}
+.search-box input {
+  width: 300px; max-width: 100%; padding: 6px 10px; border: 1px solid var(--border-strong);
+  border-radius: 7px; font-size: 13px; outline: none;
+}
+.search-box input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(29,78,216,0.12); }
+.filter-group, .toolbar-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.flt-btn, .act-btn, .mini-btn {
+  border: 1px solid var(--border-strong); background: var(--surface); color: var(--ink-muted);
+  padding: 5px 10px; border-radius: 7px; font-size: 12px; cursor: pointer; font-weight: 500;
+}
+.flt-btn.active { background: var(--ink); color: #fff; border-color: var(--ink); }
+.act-btn:hover, .mini-btn:hover { background: var(--surface-alt); color: var(--ink); }
+.mini-btn { padding: 3px 8px; font-size: 11.5px; }
+.layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(340px, 1fr);
+  gap: 16px;
+  padding: 16px 20px 28px;
+  max-width: 1680px;
+  margin: 0 auto;
+}
+@media (max-width: 1040px) { .layout { grid-template-columns: 1fr; } }
+.tree-pane, .card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  overflow: hidden;
+}
+.pane-head, .card-head {
+  padding: 10px 14px; background: var(--surface-alt); border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-weight: 600; font-size: 12.5px; color: var(--ink-muted);
+}
+.card-head h3 { margin: 0; font-size: 13px; color: var(--ink); }
+.pane-hint { font-weight: 400; font-size: 12px; color: var(--ink-soft); }
+.tree-root { padding: 10px 12px 16px; }
+.side-rail { display: flex; flex-direction: column; gap: 14px; }
+.card-body { padding: 12px 14px; }
+.badge-cnt {
+  font-size: 11px; font-family: var(--mono); background: var(--accent-bg); color: var(--accent);
+  padding: 1px 7px; border-radius: 999px; font-weight: 700;
+}
+
+.tree-branch { list-style: none; margin: 0; padding-left: 20px; border-left: 1px dashed var(--border-strong); }
+.tree-root > .tree-branch { padding-left: 0; border-left: none; }
+.tree-item { margin: 4px 0; }
+.node-row {
+  display: flex; align-items: center; gap: 7px; padding: 7px 10px; border-radius: 8px;
+  border: 1px solid transparent; cursor: pointer; transition: background 0.12s, border-color 0.12s;
+  flex-wrap: wrap;
+}
+.node-row:hover { background: var(--surface-alt); border-color: var(--border); }
+.node-row.selected { background: var(--accent-bg); border-color: #93c5fd; }
+.node-row.is-active { background: #eff6ff; border-color: #3b82f6; box-shadow: inset 3px 0 0 #2563eb; }
+.node-row.is-preempted { background: #fffbeb; border-color: #fcd34d; box-shadow: inset 3px 0 0 #d97706; }
+.twisty {
+  width: 18px; height: 18px; border: none; background: transparent; color: var(--ink-soft);
+  cursor: pointer; font-size: 11px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+}
+.node-id { font-family: var(--mono); font-size: 11.5px; color: var(--ink-soft); }
+.node-title { font-weight: 600; color: var(--ink); flex: 1 1 200px; }
+.node-row.st-done .node-title { color: var(--ink-soft); text-decoration: line-through; font-weight: 500; }
+.pill {
+  font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px; white-space: nowrap;
+}
+.st-in_progress { background: var(--accent-bg); color: var(--accent); }
+.st-preempted { background: var(--warn-bg); color: var(--warn); }
+.st-blocked { background: var(--err-bg); color: var(--err); }
+.st-done { background: var(--ok-bg); color: var(--ok); }
+.st-paused { background: var(--pause-bg); color: var(--pause); }
+.st-pending { background: #f1f5f9; color: #475569; }
+.st-cancelled { background: #e2e8f0; color: #64748b; }
+.prio-P0 { background: #fee2e2; color: #991b1b; }
+.prio-P1 { background: #e0e7ff; color: #3730a3; }
+.prio-P2 { background: #f1f5f9; color: #475569; }
+.prio-P3 { background: #f8fafc; color: #94a3b8; }
+.owner-tag { font-size: 11px; color: var(--ink-soft); border: 1px solid var(--border); padding: 0 5px; border-radius: 5px; }
+.prog-mini {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-family: var(--mono); color: var(--ink-soft);
+}
+.prog-track { width: 46px; height: 6px; background: #e2e8f0; border-radius: 999px; overflow: hidden; }
+.prog-fill { height: 100%; background: var(--ok); }
+.handle-chip {
+  font-size: 11px; font-family: var(--mono); background: #ecfeff; color: #0e7490;
+  border: 1px solid #a5f3fc; padding: 1px 6px; border-radius: 5px;
+}
+.stack-frame {
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin-bottom: 8px;
+  background: var(--surface-alt); cursor: pointer;
+}
+.stack-frame.top { background: var(--accent-bg); border-color: #93c5fd; }
+.stack-frame.suspended { background: #fffbeb; border-color: #fde68a; }
+.stack-meta { font-size: 11.5px; color: var(--ink-soft); margin-top: 3px; }
+.kv-row { margin-bottom: 8px; }
+.kv-lbl { font-size: 11.5px; font-weight: 700; color: var(--ink-soft); text-transform: uppercase; letter-spacing: 0.03em; margin-bottom: 2px; }
+.cp-box {
+  background: #fffbeb; border: 1px solid #fde68a; border-radius: 7px; padding: 8px 10px; font-size: 12.5px;
+}
+.ev-item, .note-item, .handle-item {
+  border: 1px solid var(--border); border-radius: 7px; padding: 7px 9px; margin-bottom: 6px; font-size: 12.5px;
+  background: var(--surface-alt);
+}
+.note-item.unread { border-color: #93c5fd; background: var(--accent-bg); }
+.inbox-form { margin-top: 10px; display: flex; flex-direction: column; gap: 7px; }
+.inbox-row { display: flex; gap: 6px; }
+.inbox-form select, .inbox-form input, .inbox-form textarea {
+  border: 1px solid var(--border-strong); border-radius: 7px; padding: 6px 8px; font-size: 12.5px; font-family: inherit;
+}
+.inbox-row input { flex: 1; }
+.primary-btn {
+  background: var(--accent); color: #fff; border: none; border-radius: 7px; padding: 7px 12px;
+  font-size: 12.5px; font-weight: 600; cursor: pointer; align-self: flex-start;
+}
+.primary-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.form-msg { font-size: 12px; color: var(--ok); }
+.empty-hint { font-size: 12.5px; color: var(--ink-soft); font-style: italic; }
+.detail-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand-wrap">
+    <div class="brand-title" id="proj-title">Task-Tree</div>
+    <span class="mode-pill" id="mode-pill">CONNECTING</span>
+    <span class="meta-ts" id="updated-ts"></span>
+  </div>
+  <div class="top-stats" id="top-stats"></div>
+</header>
+
+<section class="toolbar">
+  <div class="search-box">
+    <input type="search" id="search-input" placeholder="搜索节点标题、ID、标签或检查点…（快捷键 /）" aria-label="搜索任务节点">
+  </div>
+  <div class="filter-group" id="status-filters" role="group" aria-label="按状态筛选">
+    <button type="button" class="flt-btn active" data-st="all">全部</button>
+    <button type="button" class="flt-btn" data-st="in_progress">进行中</button>
+    <button type="button" class="flt-btn" data-st="preempted">插队挂起</button>
+    <button type="button" class="flt-btn" data-st="blocked">阻塞</button>
+    <button type="button" class="flt-btn" data-st="pending">待做</button>
+    <button type="button" class="flt-btn" data-st="paused">暂停</button>
+    <button type="button" class="flt-btn" data-st="done">已完成</button>
+  </div>
+  <div class="toolbar-actions">
+    <button type="button" class="act-btn" id="btn-expand-all">全部展开</button>
+    <button type="button" class="act-btn" id="btn-collapse-done">折叠已完成</button>
+    <button type="button" class="act-btn" id="btn-refresh">立即刷新</button>
+  </div>
+</section>
+
+<main class="layout">
+  <section class="tree-pane">
+    <div class="pane-head">
+      <span>任务管理树（点击任意节点查看详情 / 验收证据 / 异步批注）</span>
+      <span class="pane-hint" id="tree-count"></span>
+    </div>
+    <div class="tree-root" id="tree-root"></div>
+  </section>
+
+  <aside class="side-rail">
+    <section class="card" id="stack-card">
+      <div class="card-head">
+        <h3>焦点抢占栈（Focus / Interrupt Stack）</h3>
+        <button type="button" class="mini-btn" id="btn-pop-focus" title="弹回上一个被挂起任务">Pop 弹回</button>
+      </div>
+      <div class="card-body" id="stack-list"></div>
+    </section>
+
+    <section class="card" id="handles-card">
+      <div class="card-head">
+        <h3>后台异步任务句柄（Experiments / PR / Cron）</h3>
+        <span class="badge-cnt" id="handles-cnt">0</span>
+      </div>
+      <div class="card-body" id="handles-list"></div>
+    </section>
+
+    <section class="card" id="detail-card">
+      <div class="card-head">
+        <h3 id="detail-title">节点详情与人类异步批注（Human Inbox）</h3>
+      </div>
+      <div class="card-body" id="detail-body"></div>
+    </section>
+
+    <section class="card" id="inbox-card">
+      <div class="card-head">
+        <h3>人类异步批注箱（Agent 下一轮自动消费）</h3>
+        <span class="badge-cnt" id="inbox-cnt">0</span>
+      </div>
+      <div class="card-body">
+        <div id="inbox-list"></div>
+        <form id="inbox-form" class="inbox-form">
+          <div class="inbox-row">
+            <select id="inbox-action" aria-label="批注类型">
+              <option value="comment">批注 / 提醒</option>
+              <option value="reprioritize">调整优先级</option>
+              <option value="pause">暂停该分支</option>
+              <option value="resume">恢复该分支</option>
+              <option value="redirect">方向修正</option>
+            </select>
+            <input type="text" id="inbox-node" placeholder="关联节点ID（默认当前选中）">
+          </div>
+          <textarea id="inbox-text" rows="2" placeholder="写下你的批注或新指令，无需打断 Agent，下一轮会自动读取执行…"></textarea>
+          <button type="submit" class="primary-btn" id="inbox-submit">写入 Human Inbox</button>
+          <span class="form-msg" id="inbox-msg"></span>
+        </form>
+      </div>
+    </section>
+  </aside>
+</main>
+<script>window.__TASKTREE_SNAPSHOT__ = {"mode": "static", "tree": {"schema_version": "1.0.0", "project": "Cloud Inference Optimization (Demo)", "description": "Sanitized multi-track demo showing Focus/Interrupt preemption stack & async handles", "updated_at": "2026-12-28T03:11:20Z", "active_node_id": "T-7", "focus_stack": [{"node_id": "T-3", "reason": "primary accuracy certification", "pushed_at": "2026-12-28T03:11:20Z", "preempted_node_id": ""}, {"node_id": "T-7", "reason": "urgent human feature request", "pushed_at": "2026-12-28T03:11:20Z", "preempted_node_id": "T-3"}], "nodes": {"T-1": {"id": "T-1", "title": "Model #1: LLM Cloud Serving Optimization", "parent_id": null, "status": "pending", "priority": "P0", "owner": "shared", "summary": "End-to-end SLA, throughput, and accuracy certification across 3 hardware tiers.", "acceptance_criteria": [], "depends_on": [], "tags": [], "checkpoint": null, "evidence": [], "async_handles": [], "blocked_reason": "", "created_at": "2026-12-28T03:11:20Z", "updated_at": "2026-12-28T03:11:20Z"}, "T-2": {"id": "T-2", "title": "Hardware Tier A: New Upstream Image Anti-Obsolescence", "parent_id": "T-1", "status": "pending", "priority": "P0", "owner": "agent", "summary": "", "acceptance_criteria": [], "depends_on": [], "tags": [], "checkpoint": null, "evidence": [], "async_handles": [], "blocked_reason": "", "created_at": "2026-12-28T03:11:20Z", "updated_at": "2026-12-28T03:11:20Z"}, "T-3": {"id": "T-3", "title": "Run Full 2,374-Q Accuracy Lossless Gate", "parent_id": "T-2", "status": "preempted", "priority": "P0", "owner": "agent", "summary": "", "acceptance_criteria": ["0 errors across 2,374 questions", "Within 2-sigma baseline band"], "depends_on": [], "tags": [], "checkpoint": {"summary": "Dataset downloaded to shared storage; yielded busy node cleanly", "next_action": "Claim idle 8-die node, unpack dataset, launch full MME gate", "artifacts": [], "saved_at": "2026-12-28T03:11:20Z"}, "evidence": [], "async_handles": [{"handle_id": "cron-intel", "kind": "cron", "label": "2h Upstream Intel & PR Watch", "status": "running", "ref": "0 */2 * * *", "updated_at": "2026-12-28T03:11:20Z"}], "blocked_reason": "", "created_at": "2026-12-28T03:11:20Z", "updated_at": "2026-12-28T03:11:20Z"}, "T-4": {"id": "T-4", "title": "Evaluate ViT CUDAGraph on New Image (EC=0)", "parent_id": "T-2", "status": "pending", "priority": "P1", "owner": "agent", "summary": "", "acceptance_criteria": [], "depends_on": [], "tags": [], "checkpoint": null, "evidence": [], "async_handles": [], "blocked_reason": "", "created_at": "2026-12-28T03:11:20Z", "updated_at": "2026-12-28T03:11:20Z"}, "T-5": {"id": "T-5", "title": "Coordinate Upstream PR Review & Publish A/B Proof", "parent_id": "T-1", "status": "done", "priority": "P1", "owner": "agent", "summary": "", "acceptance_criteria": [], "depends_on": [], "tags": [], "checkpoint": null, "evidence": [{"note": "Published single-variable A/B proof (+1.24 / +1.38 pts, -2.9ms TPOT) and coordinated ownership", "ref": "PR#28296", "added_at": "2026-12-28T03:11:20Z"}], "async_handles": [], "blocked_reason": "", "created_at": "2026-12-28T03:11:20Z", "updated_at": "2026-12-28T03:11:20Z"}, "T-6": {"id": "T-6", "title": "Model #2 Validation Branch (Paused until Model #1 Saturated)", "parent_id": "T-1", "status": "paused", "priority": "P2", "owner": "agent", "summary": "", "acceptance_criteria": [], "depends_on": [], "tags": [], "checkpoint": null, "evidence": [], "async_handles": [], "blocked_reason": "", "created_at": "2026-12-28T03:11:20Z", "updated_at": "2026-12-28T03:11:20Z"}, "T-7": {"id": "T-7", "title": "Build Task-Tree-For-Agent-And-Human Tool", "parent_id": "T-1", "status": "in_progress", "priority": "P0", "owner": "agent", "summary": "Incremental Focus/Interrupt stack + live Human Web UI + beads interop.", "acceptance_criteria": [], "depends_on": [], "tags": [], "checkpoint": null, "evidence": [], "async_handles": [], "blocked_reason": "", "created_at": "2026-12-28T03:11:20Z", "updated_at": "2026-12-28T03:11:20Z"}}, "human_inbox": [{"note_id": "N-1", "node_id": "T-3", "author": "human", "text": "After finishing Task-Tree MVP, check idle nodes and complete the full accuracy gate.", "action": "comment", "acked": false, "created_at": "2026-12-28T03:11:20Z", "acked_at": ""}], "next_seq": 8, "next_note_seq": 2}, "rollups": {"T-1": {"done": 1, "total": 5, "pct": 20.0}, "T-2": {"done": 0, "total": 2, "pct": 0.0}, "T-3": {"done": 0, "total": 1, "pct": 0.0}, "T-4": {"done": 0, "total": 1, "pct": 0.0}, "T-5": {"done": 1, "total": 1, "pct": 100.0}, "T-6": {"done": 0, "total": 1, "pct": 0.0}, "T-7": {"done": 0, "total": 1, "pct": 0.0}}, "resume": {"project": "Cloud Inference Optimization (Demo)", "updated_at": "2026-12-28T03:11:20Z", "counts": {"pending": 3, "in_progress": 1, "preempted": 1, "blocked": 0, "paused": 1, "done": 1, "cancelled": 0}, "active": {"id": "T-7", "title": "Build Task-Tree-For-Agent-And-Human Tool", "parent_id": "T-1", "status": "in_progress", "priority": "P0", "owner": "agent", "summary": "Incremental Focus/Interrupt stack + live Human Web UI + beads interop.", "acceptance_criteria": [], "depends_on": [], "tags": [], "checkpoint": null, "evidence": [], "async_handles": [], "blocked_reason": "", "created_at": "2026-12-28T03:11:20Z", "updated_at": "2026-12-28T03:11:20Z"}, "active_lineage": [{"id": "T-1", "title": "Model #1: LLM Cloud Serving Optimization", "status": "pending"}, {"id": "T-7", "title": "Build Task-Tree-For-Agent-And-Human Tool", "status": "in_progress"}], "suspended_stack": [{"id": "T-3", "title": "Run Full 2,374-Q Accuracy Lossless Gate", "status": "preempted", "priority": "P0", "checkpoint": "Dataset downloaded to shared storage; yielded busy node cleanly", "next_action": "Claim idle 8-die node, unpack dataset, launch full MME gate", "reason": "primary accuracy certification"}], "running_handles": [{"node_id": "T-3", "node_title": "Run Full 2,374-Q Accuracy Lossless Gate", "handle_id": "cron-intel", "kind": "cron", "label": "2h Upstream Intel & PR Watch", "status": "running", "ref": "0 */2 * * *"}], "unread_human_notes": [{"note_id": "N-1", "node_id": "T-3", "author": "human", "action": "comment", "text": "After finishing Task-Tree MVP, check idle nodes and complete the full accuracy gate.", "created_at": "2026-12-28T03:11:20Z"}], "ready_queue": [{"id": "T-3", "title": "Run Full 2,374-Q Accuracy Lossless Gate", "priority": "P0", "parent_id": "T-2"}, {"id": "T-4", "title": "Evaluate ViT CUDAGraph on New Image (EC=0)", "priority": "P1", "parent_id": "T-2"}]}, "events": [{"ts": "2026-12-28T03:11:20Z", "type": "init", "project": "Cloud Inference Optimization (Demo)"}, {"ts": "2026-12-28T03:11:20Z", "type": "add", "node_id": "T-1", "parent_id": null, "title": "Model #1: LLM Cloud Serving Optimization"}, {"ts": "2026-12-28T03:11:20Z", "type": "add", "node_id": "T-2", "parent_id": "T-1", "title": "Hardware Tier A: New Upstream Image Anti-Obsolescence"}, {"ts": "2026-12-28T03:11:20Z", "type": "add", "node_id": "T-3", "parent_id": "T-2", "title": "Run Full 2,374-Q Accuracy Lossless Gate"}, {"ts": "2026-12-28T03:11:20Z", "type": "add", "node_id": "T-4", "parent_id": "T-2", "title": "Evaluate ViT CUDAGraph on New Image (EC=0)"}, {"ts": "2026-12-28T03:11:20Z", "type": "add", "node_id": "T-5", "parent_id": "T-1", "title": "Coordinate Upstream PR Review & Publish A/B Proof"}, {"ts": "2026-12-28T03:11:20Z", "type": "done", "node_id": "T-5", "evidence": "Published single-variable A/B proof (+1.24 / +1.38 pts, -2.9ms TPOT) and coordinated ownership", "ref": "PR#28296"}, {"ts": "2026-12-28T03:11:20Z", "type": "add", "node_id": "T-6", "parent_id": "T-1", "title": "Model #2 Validation Branch (Paused until Model #1 Saturated)"}, {"ts": "2026-12-28T03:11:20Z", "type": "focus_push", "node_id": "T-3", "preempted": "", "reason": "primary accuracy certification"}, {"ts": "2026-12-28T03:11:20Z", "type": "handle_add", "node_id": "T-3", "handle_id": "cron-intel", "status": "running"}, {"ts": "2026-12-28T03:11:20Z", "type": "add", "node_id": "T-7", "parent_id": "T-1", "title": "Build Task-Tree-For-Agent-And-Human Tool"}, {"ts": "2026-12-28T03:11:20Z", "type": "focus_push", "node_id": "T-7", "preempted": "T-3", "reason": "urgent human feature request"}, {"ts": "2026-12-28T03:11:20Z", "type": "human_note", "note_id": "N-1", "node_id": "T-3", "action": "comment"}]};</script>
+<script>
+/* SPDX-License-Identifier: Apache-2.0 */
+(function () {
+  const ST_ZH = {
+    in_progress: '进行中', preempted: '插队挂起', blocked: '阻塞',
+    pending: '待做', paused: '暂停', done: '已完成', cancelled: '已取消'
+  };
+  const PRIO_ORD = { P0: 0, P1: 1, P2: 2, P3: 3 };
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+
+  let payload = null;
+  let selectedId = null;
+  let statusFilter = 'all';
+  let searchQ = '';
+  const collapsed = new Set();
+  const isStatic = Boolean(window.__TASKTREE_SNAPSHOT__);
+
+  async function loadData() {
+    if (isStatic) {
+      payload = window.__TASKTREE_SNAPSHOT__;
+      render();
+      return;
+    }
+    try {
+      const r = await fetch('/api/tree', { cache: 'no-store' });
+      if (!r.ok) return;
+      payload = await r.json();
+      render();
+    } catch (_) {}
+  }
+
+  function childrenOf(nodes, pid) {
+    return Object.values(nodes)
+      .filter(n => (n.parent_id || null) === pid)
+      .sort((a, b) => (PRIO_ORD[a.priority] ?? 9) - (PRIO_ORD[b.priority] ?? 9) || a.id.localeCompare(b.id));
+  }
+
+  function matchesNode(n) {
+    const stOk = statusFilter === 'all' || n.status === statusFilter;
+    if (!stOk) return false;
+    if (!searchQ) return true;
+    const hay = [n.id, n.title, n.summary, (n.tags || []).join(' '), n.checkpoint ? n.checkpoint.summary : ''].join(' ').toLowerCase();
+    return hay.includes(searchQ);
+  }
+
+  function hasVisibleInSubtree(nodes, id) {
+    const n = nodes[id];
+    if (!n) return false;
+    if (matchesNode(n)) return true;
+    return childrenOf(nodes, id).some(c => hasVisibleInSubtree(nodes, c.id));
+  }
+
+  function renderTopbar(tree, resume) {
+    document.getElementById('proj-title').textContent = tree.project || 'Task-Tree';
+    const mp = document.getElementById('mode-pill');
+    mp.textContent = isStatic ? 'STATIC SNAPSHOT' : 'LIVE · 2s REFRESH';
+    mp.className = 'mode-pill' + (isStatic ? ' static' : '');
+    document.getElementById('updated-ts').textContent = '更新: ' + (tree.updated_at || '');
+    const c = resume.counts || {};
+    const tot = Object.keys(tree.nodes || {}).length;
+    document.getElementById('top-stats').innerHTML =
+      `<span class="stat-chip">总计 <strong>${tot}</strong></span>` +
+      `<span class="stat-chip">进行中 <strong>${c.in_progress || 0}</strong></span>` +
+      `<span class="stat-chip">插队挂起 <strong>${c.preempted || 0}</strong></span>` +
+      `<span class="stat-chip">阻塞 <strong>${c.blocked || 0}</strong></span>` +
+      `<span class="stat-chip">已完成 <strong>${c.done || 0}</strong></span>`;
+  }
+
+  function renderTree(tree, rollups) {
+    const nodes = tree.nodes || {};
+    const rootEl = document.getElementById('tree-root');
+    let visibleCount = 0;
+
+    function buildBranch(pid) {
+      const kids = childrenOf(nodes, pid).filter(c => hasVisibleInSubtree(nodes, c.id));
+      if (!kids.length) return '';
+      return '<ul class="tree-branch">' + kids.map(n => {
+        visibleCount++;
+        const allKids = childrenOf(nodes, n.id);
+        const isCol = collapsed.has(n.id);
+        const rp = rollups[n.id] || { done: 0, total: 1, pct: 0 };
+        const cls = ['node-row', 'st-' + n.status];
+        if (n.id === selectedId) cls.push('selected');
+        if (n.id === tree.active_node_id) cls.push('is-active');
+        else if (n.status === 'preempted') cls.push('is-preempted');
+        const twisty = allKids.length
+          ? `<button type="button" class="twisty" data-toggle="${esc(n.id)}">${isCol ? '▸' : '▾'}</button>`
+          : '<span class="twisty">·</span>';
+        const prog = allKids.length
+          ? `<span class="prog-mini"><span class="prog-track"><span class="prog-fill" style="width:${rp.pct}%"></span></span>${rp.done}/${rp.total}</span>`
+          : '';
+        const handles = (n.async_handles || []).filter(h => h.status === 'running' || h.status === 'waiting')
+          .map(h => `<span class="handle-chip">${esc(h.kind)}:${esc(h.label)}</span>`).join('');
+        return `<li class="tree-item"><div class="${cls.join(' ')}" data-select="${esc(n.id)}">` +
+          `${twisty}<span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span>` +
+          `<span class="node-id">${esc(n.id)}</span>` +
+          `<span class="node-title">${esc(n.title)}</span>` +
+          `${handles}${prog}` +
+          `<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span>` +
+          `<span class="owner-tag">${esc(n.owner)}</span></div>` +
+          (!isCol ? buildBranch(n.id) : '') + '</li>';
+      }).join('') + '</ul>';
+    }
+
+    rootEl.innerHTML = buildBranch(null) || '<div class="empty-hint">无匹配的任务节点</div>';
+    document.getElementById('tree-count').textContent = `显示 ${visibleCount} 个节点`;
+  }
+
+  function renderSideRail(tree, resume) {
+    const nodes = tree.nodes || {};
+    const stackEl = document.getElementById('stack-list');
+    const frames = [];
+    if (resume.active) frames.push({ top: true, id: resume.active.id, title: resume.active.title, status: 'in_progress', priority: resume.active.priority, reason: '当前焦点', checkpoint: (resume.active.checkpoint || {}).summary || '', next_action: (resume.active.checkpoint || {}).next_action || '' });
+    (resume.suspended_stack || []).forEach(s => frames.push(Object.assign({ top: false }, s)));
+    stackEl.innerHTML = frames.length ? frames.map((f, i) =>
+      `<div class="stack-frame ${f.top ? 'top' : 'suspended'}" data-select="${esc(f.id)}">` +
+      `<div><strong>${f.top ? '▶ TOP' : '⏸ #' + i}</strong> <span class="pill prio-${esc(f.priority)}">${esc(f.priority)}</span> ` +
+      `<span class="node-id">${esc(f.id)}</span> ${esc(f.title)}</div>` +
+      (f.reason ? `<div class="stack-meta">原因: ${esc(f.reason)}</div>` : '') +
+      (f.checkpoint ? `<div class="stack-meta">现场快照: ${esc(f.checkpoint)}</div>` : '') +
+      (f.next_action ? `<div class="stack-meta">恢复下一步: ${esc(f.next_action)}</div>` : '') +
+      `</div>`
+    ).join('') : '<div class="empty-hint">当前焦点栈为空</div>';
+
+    const handles = resume.running_handles || [];
+    document.getElementById('handles-cnt').textContent = String(handles.length);
+    document.getElementById('handles-list').innerHTML = handles.length ? handles.map(h =>
+      `<div class="handle-item" data-select="${esc(h.node_id)}" style="cursor:pointer">` +
+      `<div><span class="handle-chip">${esc(h.kind)} · ${esc(h.status)}</span> <strong>${esc(h.label)}</strong></div>` +
+      `<div class="stack-meta">归属节点: ${esc(h.node_id)} (${esc(h.node_title)}) ${h.ref ? '· ' + esc(h.ref) : ''}</div></div>`
+    ).join('') : '<div class="empty-hint">暂无运行中的外部异步句柄</div>';
+
+    const notes = (tree.human_inbox || []).slice().reverse();
+    const unreadCnt = notes.filter(n => !n.acked).length;
+    document.getElementById('inbox-cnt').textContent = `${unreadCnt} 未读 / ${notes.length}`;
+    document.getElementById('inbox-list').innerHTML = notes.length ? notes.slice(0, 10).map(n =>
+      `<div class="note-item ${n.acked ? '' : 'unread'}">` +
+      `<div><strong>${esc(n.note_id)}</strong> [${esc(n.action)}] → <code>${esc(n.node_id || 'ROOT')}</code> ` +
+      `<span class="pill ${n.acked ? 'st-done' : 'st-in_progress'}">${n.acked ? '已消费' : '待 Agent 读取'}</span></div>` +
+      `<div style="margin-top:3px">${esc(n.text)}</div>` +
+      `<div class="stack-meta">${esc(n.author)} · ${esc(n.created_at)}</div></div>`
+    ).join('') : '<div class="empty-hint">暂无人类异步批注</div>';
+
+    if (!selectedId || !nodes[selectedId]) selectedId = tree.active_node_id || Object.keys(nodes)[0] || null;
+    renderDetail(nodes, selectedId, tree.active_node_id);
+  }
+
+  function renderDetail(nodes, id, activeId) {
+    const el = document.getElementById('detail-body');
+    const n = id && nodes[id];
+    if (!n) { el.innerHTML = '<div class="empty-hint">点击左侧任意任务节点查看详情</div>'; return; }
+    document.getElementById('detail-title').textContent = `节点详情 · ${n.id}`;
+    const inboxNode = document.getElementById('inbox-node');
+    if (inboxNode && !inboxNode.matches(':focus')) inboxNode.value = n.id;
+
+    const actionsHtml = !isStatic ? (
+      `<div class="detail-actions">` +
+      (n.id !== activeId && n.status !== 'done' && n.status !== 'cancelled'
+        ? `<button type="button" class="mini-btn" data-push="${esc(n.id)}">▶ 切为当前焦点 (Push)</button>` : '') +
+      `<select id="detail-prio" class="mini-btn" data-prio-node="${esc(n.id)}">` +
+      ['P0', 'P1', 'P2', 'P3'].map(p => `<option value="${p}"${p === n.priority ? ' selected' : ''}>优先级 ${p}</option>`).join('') +
+      `</select></div>`
+    ) : '';
+
+    const cp = n.checkpoint ? `<div class="kv-row"><div class="kv-lbl">现场快照 (Checkpoint)</div><div class="cp-box">` +
+      `<div><strong>进度:</strong> ${esc(n.checkpoint.summary || '—')}</div>` +
+      (n.checkpoint.next_action ? `<div><strong>恢复下一步:</strong> ${esc(n.checkpoint.next_action)}</div>` : '') +
+      `</div></div>` : '';
+    const ac = (n.acceptance_criteria || []).length ? `<div class="kv-row"><div class="kv-lbl">验收门禁 (Completion Criteria)</div><ul>` +
+      n.acceptance_criteria.map(c => `<li>${esc(c)}</li>`).join('') + `</ul></div>` : '';
+    const ev = (n.evidence || []).length ? `<div class="kv-row"><div class="kv-lbl">已附证据 (Evidence)</div>` +
+      n.evidence.map(e => `<div class="ev-item">${esc(e.note)} ${e.ref ? `<code>${esc(e.ref)}</code>` : ''}</div>`).join('') + `</div>` : '';
+
+    el.innerHTML = `${actionsHtml}` +
+      `<div class="kv-row"><div class="kv-lbl">标题</div><div><strong>${esc(n.title)}</strong> ` +
+      `<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span></div></div>` +
+      (n.summary ? `<div class="kv-row"><div class="kv-lbl">说明</div><div>${esc(n.summary)}</div></div>` : '') +
+      (n.blocked_reason ? `<div class="kv-row"><div class="kv-lbl">阻塞原因</div><div style="color:var(--err)">${esc(n.blocked_reason)}</div></div>` : '') +
+      ((n.depends_on || []).length ? `<div class="kv-row"><div class="kv-lbl">前置依赖</div><div>${n.depends_on.map(d => `<code>${esc(d)}</code>`).join(', ')}</div></div>` : '') +
+      cp + ac + ev;
+  }
+
+  function render() {
+    if (!payload || !payload.tree) return;
+    renderTopbar(payload.tree, payload.resume || {});
+    renderTree(payload.tree, payload.rollups || {});
+    renderSideRail(payload.tree, payload.resume || {});
+    const btnPop = document.getElementById('btn-pop-focus');
+    const subBtn = document.getElementById('inbox-submit');
+    if (isStatic) {
+      if (btnPop) btnPop.style.display = 'none';
+      if (subBtn) { subBtn.disabled = true; subBtn.textContent = '静态快照只读（运行 tt serve 开启实时批注）'; }
+    }
+  }
+
+  document.addEventListener('click', async e => {
+    const tog = e.target.closest('[data-toggle]');
+    if (tog) {
+      e.stopPropagation();
+      const id = tog.getAttribute('data-toggle');
+      collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id);
+      render(); return;
+    }
+    const sel = e.target.closest('[data-select]');
+    if (sel) { selectedId = sel.getAttribute('data-select'); render(); return; }
+    const pbtn = e.target.closest('[data-push]');
+    if (pbtn && !isStatic) {
+      await fetch('/api/focus/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ node_id: pbtn.getAttribute('data-push'), reason: 'human UI push' }) });
+      await loadData();
+    }
+  });
+
+  document.addEventListener('change', async e => {
+    if (e.target && e.target.id === 'detail-prio' && !isStatic) {
+      await fetch('/api/node/priority', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ node_id: e.target.getAttribute('data-prio-node'), priority: e.target.value }) });
+      await loadData();
+    }
+  });
+
+  document.getElementById('status-filters').addEventListener('click', e => {
+    const b = e.target.closest('[data-st]'); if (!b) return;
+    statusFilter = b.getAttribute('data-st');
+    document.querySelectorAll('.flt-btn').forEach(x => x.classList.toggle('active', x === b));
+    render();
+  });
+  document.getElementById('search-input').addEventListener('input', e => { searchQ = (e.target.value || '').trim().toLowerCase(); render(); });
+  document.addEventListener('keydown', e => { if (e.key === '/' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') { e.preventDefault(); document.getElementById('search-input').focus(); } });
+  document.getElementById('btn-expand-all').addEventListener('click', () => { collapsed.clear(); render(); });
+  document.getElementById('btn-collapse-done').addEventListener('click', () => {
+    if (!payload) return;
+    Object.values(payload.tree.nodes || {}).forEach(n => { if (n.status === 'done') collapsed.add(n.id); });
+    render();
+  });
+  document.getElementById('btn-refresh').addEventListener('click', loadData);
+  document.getElementById('btn-pop-focus').addEventListener('click', async () => {
+    if (isStatic) return;
+    await fetch('/api/focus/pop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ note: 'human UI pop' }) });
+    await loadData();
+  });
+  document.getElementById('inbox-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    if (isStatic) return;
+    const text = document.getElementById('inbox-text').value.trim();
+    if (!text) return;
+    const node_id = document.getElementById('inbox-node').value.trim();
+    const action = document.getElementById('inbox-action').value;
+    const r = await fetch('/api/inbox', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ node_id, text, action }) });
+    const res = await r.json();
+    const msg = document.getElementById('inbox-msg');
+    if (res.ok) {
+      document.getElementById('inbox-text').value = '';
+      msg.textContent = `已写入 ${res.note_id}，Agent 下一轮将自动读取`;
+      await loadData();
+    } else { msg.textContent = '失败: ' + (res.error || ''); }
+  });
+
+  loadData();
+  if (!isStatic) setInterval(loadData, 2000);
+})();
+
+</script>
+</body>
+</html>

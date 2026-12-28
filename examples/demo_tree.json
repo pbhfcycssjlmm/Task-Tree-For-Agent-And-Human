@@ -1,0 +1,186 @@
+{
+  "schema_version": "1.0.0",
+  "project": "Cloud Inference Optimization (Demo)",
+  "description": "Sanitized multi-track demo showing Focus/Interrupt preemption stack & async handles",
+  "updated_at": "2026-12-28T03:11:20Z",
+  "active_node_id": "T-7",
+  "focus_stack": [
+    {
+      "node_id": "T-3",
+      "reason": "primary accuracy certification",
+      "pushed_at": "2026-12-28T03:11:20Z",
+      "preempted_node_id": ""
+    },
+    {
+      "node_id": "T-7",
+      "reason": "urgent human feature request",
+      "pushed_at": "2026-12-28T03:11:20Z",
+      "preempted_node_id": "T-3"
+    }
+  ],
+  "nodes": {
+    "T-1": {
+      "id": "T-1",
+      "title": "Model #1: LLM Cloud Serving Optimization",
+      "parent_id": null,
+      "status": "pending",
+      "priority": "P0",
+      "owner": "shared",
+      "summary": "End-to-end SLA, throughput, and accuracy certification across 3 hardware tiers.",
+      "acceptance_criteria": [],
+      "depends_on": [],
+      "tags": [],
+      "checkpoint": null,
+      "evidence": [],
+      "async_handles": [],
+      "blocked_reason": "",
+      "created_at": "2026-12-28T03:11:20Z",
+      "updated_at": "2026-12-28T03:11:20Z"
+    },
+    "T-2": {
+      "id": "T-2",
+      "title": "Hardware Tier A: New Upstream Image Anti-Obsolescence",
+      "parent_id": "T-1",
+      "status": "pending",
+      "priority": "P0",
+      "owner": "agent",
+      "summary": "",
+      "acceptance_criteria": [],
+      "depends_on": [],
+      "tags": [],
+      "checkpoint": null,
+      "evidence": [],
+      "async_handles": [],
+      "blocked_reason": "",
+      "created_at": "2026-12-28T03:11:20Z",
+      "updated_at": "2026-12-28T03:11:20Z"
+    },
+    "T-3": {
+      "id": "T-3",
+      "title": "Run Full 2,374-Q Accuracy Lossless Gate",
+      "parent_id": "T-2",
+      "status": "preempted",
+      "priority": "P0",
+      "owner": "agent",
+      "summary": "",
+      "acceptance_criteria": [
+        "0 errors across 2,374 questions",
+        "Within 2-sigma baseline band"
+      ],
+      "depends_on": [],
+      "tags": [],
+      "checkpoint": {
+        "summary": "Dataset downloaded to shared storage; yielded busy node cleanly",
+        "next_action": "Claim idle 8-die node, unpack dataset, launch full MME gate",
+        "artifacts": [],
+        "saved_at": "2026-12-28T03:11:20Z"
+      },
+      "evidence": [],
+      "async_handles": [
+        {
+          "handle_id": "cron-intel",
+          "kind": "cron",
+          "label": "2h Upstream Intel & PR Watch",
+          "status": "running",
+          "ref": "0 */2 * * *",
+          "updated_at": "2026-12-28T03:11:20Z"
+        }
+      ],
+      "blocked_reason": "",
+      "created_at": "2026-12-28T03:11:20Z",
+      "updated_at": "2026-12-28T03:11:20Z"
+    },
+    "T-4": {
+      "id": "T-4",
+      "title": "Evaluate ViT CUDAGraph on New Image (EC=0)",
+      "parent_id": "T-2",
+      "status": "pending",
+      "priority": "P1",
+      "owner": "agent",
+      "summary": "",
+      "acceptance_criteria": [],
+      "depends_on": [],
+      "tags": [],
+      "checkpoint": null,
+      "evidence": [],
+      "async_handles": [],
+      "blocked_reason": "",
+      "created_at": "2026-12-28T03:11:20Z",
+      "updated_at": "2026-12-28T03:11:20Z"
+    },
+    "T-5": {
+      "id": "T-5",
+      "title": "Coordinate Upstream PR Review & Publish A/B Proof",
+      "parent_id": "T-1",
+      "status": "done",
+      "priority": "P1",
+      "owner": "agent",
+      "summary": "",
+      "acceptance_criteria": [],
+      "depends_on": [],
+      "tags": [],
+      "checkpoint": null,
+      "evidence": [
+        {
+          "note": "Published single-variable A/B proof (+1.24 / +1.38 pts, -2.9ms TPOT) and coordinated ownership",
+          "ref": "PR#28296",
+          "added_at": "2026-12-28T03:11:20Z"
+        }
+      ],
+      "async_handles": [],
+      "blocked_reason": "",
+      "created_at": "2026-12-28T03:11:20Z",
+      "updated_at": "2026-12-28T03:11:20Z"
+    },
+    "T-6": {
+      "id": "T-6",
+      "title": "Model #2 Validation Branch (Paused until Model #1 Saturated)",
+      "parent_id": "T-1",
+      "status": "paused",
+      "priority": "P2",
+      "owner": "agent",
+      "summary": "",
+      "acceptance_criteria": [],
+      "depends_on": [],
+      "tags": [],
+      "checkpoint": null,
+      "evidence": [],
+      "async_handles": [],
+      "blocked_reason": "",
+      "created_at": "2026-12-28T03:11:20Z",
+      "updated_at": "2026-12-28T03:11:20Z"
+    },
+    "T-7": {
+      "id": "T-7",
+      "title": "Build Task-Tree-For-Agent-And-Human Tool",
+      "parent_id": "T-1",
+      "status": "in_progress",
+      "priority": "P0",
+      "owner": "agent",
+      "summary": "Incremental Focus/Interrupt stack + live Human Web UI + beads interop.",
+      "acceptance_criteria": [],
+      "depends_on": [],
+      "tags": [],
+      "checkpoint": null,
+      "evidence": [],
+      "async_handles": [],
+      "blocked_reason": "",
+      "created_at": "2026-12-28T03:11:20Z",
+      "updated_at": "2026-12-28T03:11:20Z"
+    }
+  },
+  "human_inbox": [
+    {
+      "note_id": "N-1",
+      "node_id": "T-3",
+      "author": "human",
+      "text": "After finishing Task-Tree MVP, check idle nodes and complete the full accuracy gate.",
+      "action": "comment",
+      "acked": false,
+      "created_at": "2026-12-28T03:11:20Z",
+      "acked_at": ""
+    }
+  ],
+  "next_seq": 8,
+  "next_note_seq": 2
+}

@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Task-Tree · Agent &amp; Human Live Board</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand-wrap">
+    <div class="brand-title" id="proj-title">Task-Tree</div>
+    <span class="mode-pill" id="mode-pill">CONNECTING</span>
+    <span class="meta-ts" id="updated-ts"></span>
+  </div>
+  <div class="top-stats" id="top-stats"></div>
+</header>
+
+<section class="toolbar">
+  <div class="search-box">
+    <input type="search" id="search-input" placeholder="搜索节点标题、ID、标签或检查点…（快捷键 /）" aria-label="搜索任务节点">
+  </div>
+  <div class="filter-group" id="status-filters" role="group" aria-label="按状态筛选">
+    <button type="button" class="flt-btn active" data-st="all">全部</button>
+    <button type="button" class="flt-btn" data-st="in_progress">进行中</button>
+    <button type="button" class="flt-btn" data-st="preempted">插队挂起</button>
+    <button type="button" class="flt-btn" data-st="blocked">阻塞</button>
+    <button type="button" class="flt-btn" data-st="pending">待做</button>
+    <button type="button" class="flt-btn" data-st="paused">暂停</button>
+    <button type="button" class="flt-btn" data-st="done">已完成</button>
+  </div>
+  <div class="toolbar-actions">
+    <button type="button" class="act-btn" id="btn-expand-all">全部展开</button>
+    <button type="button" class="act-btn" id="btn-collapse-done">折叠已完成</button>
+    <button type="button" class="act-btn" id="btn-refresh">立即刷新</button>
+  </div>
+</section>
+
+<main class="layout">
+  <section class="tree-pane">
+    <div class="pane-head">
+      <span>任务管理树（点击任意节点查看详情 / 验收证据 / 异步批注）</span>
+      <span class="pane-hint" id="tree-count"></span>
+    </div>
+    <div class="tree-root" id="tree-root"></div>
+  </section>
+
+  <aside class="side-rail">
+    <section class="card" id="stack-card">
+      <div class="card-head">
+        <h3>焦点抢占栈（Focus / Interrupt Stack）</h3>
+        <button type="button" class="mini-btn" id="btn-pop-focus" title="弹回上一个被挂起任务">Pop 弹回</button>
+      </div>
+      <div class="card-body" id="stack-list"></div>
+    </section>
+
+    <section class="card" id="handles-card">
+      <div class="card-head">
+        <h3>后台异步任务句柄（Experiments / PR / Cron）</h3>
+        <span class="badge-cnt" id="handles-cnt">0</span>
+      </div>
+      <div class="card-body" id="handles-list"></div>
+    </section>
+
+    <section class="card" id="detail-card">
+      <div class="card-head">
+        <h3 id="detail-title">节点详情与人类异步批注（Human Inbox）</h3>
+      </div>
+      <div class="card-body" id="detail-body"></div>
+    </section>
+
+    <section class="card" id="inbox-card">
+      <div class="card-head">
+        <h3>人类异步批注箱（Agent 下一轮自动消费）</h3>
+        <span class="badge-cnt" id="inbox-cnt">0</span>
+      </div>
+      <div class="card-body">
+        <div id="inbox-list"></div>
+        <form id="inbox-form" class="inbox-form">
+          <div class="inbox-row">
+            <select id="inbox-action" aria-label="批注类型">
+              <option value="comment">批注 / 提醒</option>
+              <option value="reprioritize">调整优先级</option>
+              <option value="pause">暂停该分支</option>
+              <option value="resume">恢复该分支</option>
+              <option value="redirect">方向修正</option>
+            </select>
+            <input type="text" id="inbox-node" placeholder="关联节点ID（默认当前选中）">
+          </div>
+          <textarea id="inbox-text" rows="2" placeholder="写下你的批注或新指令，无需打断 Agent，下一轮会自动读取执行…"></textarea>
+          <button type="submit" class="primary-btn" id="inbox-submit">写入 Human Inbox</button>
+          <span class="form-msg" id="inbox-msg"></span>
+        </form>
+      </div>
+    </section>
+  </aside>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
