@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Git-native atomic JSON store + append-only JSONL event log for task trees."""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .models import FocusFrame, HumanNote, SCHEMA_VERSION, TaskNode, utc_now
+
+DEFAULT_DIRNAME = ".tasktree"
+TREE_FILENAME = "tree.json"
+EVENTS_FILENAME = "events.jsonl"
+
+
+@dataclass
+class TreeDoc:
+    schema_version: str = SCHEMA_VERSION
+    project: str = "Untitled Project"
+    description: str = ""
+    updated_at: str = field(default_factory=utc_now)
+    active_node_id: str | None = None
+    focus_stack: list[FocusFrame] = field(default_factory=list)
+    nodes: dict[str, TaskNode] = field(default_factory=dict)
+    human_inbox: list[HumanNote] = field(default_factory=list)
+    next_seq: int = 1
+    next_note_seq: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "project": self.project,
+            "description": self.description,
+            "updated_at": self.updated_at,
+            "active_node_id": self.active_node_id,
+            "focus_stack": [asdict(f) for f in self.focus_stack],
+            "nodes": {nid: self.nodes[nid].to_dict() for nid in sorted(self.nodes)},
+            "human_inbox": [asdict(n) for n in self.human_inbox],
+            "next_seq": self.next_seq,
+            "next_note_seq": self.next_note_seq,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "TreeDoc":
+        nodes_raw = d.get("nodes") or {}
+        return cls(
+            schema_version=str(d.get("schema_version") or SCHEMA_VERSION),
+            project=str(d.get("project") or "Untitled Project"),
+            description=str(d.get("description") or ""),
+            updated_at=str(d.get("updated_at") or utc_now()),
+            active_node_id=d.get("active_node_id"),
+            focus_stack=[FocusFrame.from_dict(x) for x in d.get("focus_stack", [])],
+            nodes={k: TaskNode.from_dict(v) for k, v in nodes_raw.items()},
+            human_inbox=[HumanNote.from_dict(x) for x in d.get("human_inbox", [])],
+            next_seq=int(d.get("next_seq") or (len(nodes_raw) + 1)),
+            next_note_seq=int(d.get("next_note_seq") or (len(d.get("human_inbox", [])) + 1)),
+        )
+
+
+class TreeStore:
+    """Atomic, Git-diffable persistence backed by `<root>/.tasktree/tree.json`."""
+
+    def __init__(self, root: Path | str) -> None:
+        p = Path(root).resolve()
+        if p.name == TREE_FILENAME:
+            self.data_dir = p.parent
+            self.tree_path = p
+        elif p.name == DEFAULT_DIRNAME or (p / TREE_FILENAME).exists():
+            self.data_dir = p
+            self.tree_path = p / TREE_FILENAME
+        else:
+            self.data_dir = p / DEFAULT_DIRNAME
+            self.tree_path = self.data_dir / TREE_FILENAME
+        self.events_path = self.data_dir / EVENTS_FILENAME
+
+    def exists(self) -> bool:
+        return self.tree_path.exists()
+
+    def init(self, project: str, description: str = "", force: bool = False) -> TreeDoc:
+        if self.exists() and not force:
+            raise FileExistsError(f"Task tree already exists at {self.tree_path}")
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        doc = TreeDoc(project=project, description=description)
+        self.save(doc, event={"type": "init", "project": project})
+        return doc
+
+    def load(self) -> TreeDoc:
+        if not self.exists():
+            raise FileNotFoundError(
+                f"No task tree found at {self.tree_path}. Run `tt init` first."
+            )
+        raw = json.loads(self.tree_path.read_text(encoding="utf-8"))
+        return TreeDoc.from_dict(raw)
+
+    def save(self, doc: TreeDoc, event: dict[str, Any] | None = None) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        doc.updated_at = utc_now()
+        payload = json.dumps(doc.to_dict(), indent=2, ensure_ascii=False) + "\n"
+        fd, tmp = tempfile.mkstemp(prefix=".tree_", suffix=".tmp", dir=str(self.data_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.tree_path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        if event is not None:
+            rec = {"ts": doc.updated_at, **event}
+            with self.events_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def recent_events(self, limit: int = 30) -> list[dict[str, Any]]:
+        if not self.events_path.exists():
+            return []
+        lines = [l for l in self.events_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        out: list[dict[str, Any]] = []
+        for l in lines[-limit:]:
+            try:
+                out.append(json.loads(l))
+            except json.JSONDecodeError:
+                continue
+        return out

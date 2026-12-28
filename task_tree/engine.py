@@ -1,0 +1,431 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Task-Tree engine: hierarchy ops, Focus/Interrupt preemption stack, gates & resume."""
+from __future__ import annotations
+
+from typing import Any
+
+from .models import (
+    AsyncHandle,
+    Checkpoint,
+    EvidenceItem,
+    FocusFrame,
+    HumanNote,
+    TERMINAL_STATUSES,
+    TaskNode,
+    VALID_PRIORITIES,
+    VALID_STATUSES,
+    utc_now,
+)
+from .store import TreeDoc, TreeStore
+
+
+class TaskTreeEngine:
+    """High-level operations on a persistent Agent + Human Task Tree."""
+
+    def __init__(self, store: TreeStore) -> None:
+        self.store = store
+
+    # --- Node queries & validation -----------------------------------------
+
+    @staticmethod
+    def children_of(doc: TreeDoc, parent_id: str | None) -> list[TaskNode]:
+        prio_ord = {p: i for i, p in enumerate(VALID_PRIORITIES)}
+        kids = [n for n in doc.nodes.values() if n.parent_id == parent_id]
+        kids.sort(key=lambda n: (prio_ord.get(n.priority, 9), n.created_at, n.id))
+        return kids
+
+    @staticmethod
+    def lineage_of(doc: TreeDoc, node_id: str) -> list[TaskNode]:
+        chain: list[TaskNode] = []
+        seen: set[str] = set()
+        cur: str | None = node_id
+        while cur is not None and cur in doc.nodes and cur not in seen:
+            seen.add(cur)
+            node = doc.nodes[cur]
+            chain.append(node)
+            cur = node.parent_id
+        chain.reverse()
+        return chain
+
+    @staticmethod
+    def _has_dep_cycle(doc: TreeDoc, src: str, target: str) -> bool:
+        stack = [target]
+        seen: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur == src:
+                return True
+            if cur in seen or cur not in doc.nodes:
+                continue
+            seen.add(cur)
+            stack.extend(doc.nodes[cur].depends_on)
+        return False
+
+    @staticmethod
+    def is_ready(doc: TreeDoc, node: TaskNode) -> bool:
+        if node.status not in ("pending", "preempted"):
+            return False
+        for dep in node.depends_on:
+            dn = doc.nodes.get(dep)
+            if dn is not None and dn.status != "done":
+                return False
+        return True
+
+    @classmethod
+    def rollup_progress(cls, doc: TreeDoc, node_id: str) -> dict[str, Any]:
+        kids = cls.children_of(doc, node_id)
+        if not kids:
+            st = doc.nodes[node_id].status
+            done = 1 if st == "done" else 0
+            return {"done": done, "total": 1, "pct": 100.0 if done else 0.0}
+        done_sum, tot_sum = 0, 0
+        for k in kids:
+            sub = cls.rollup_progress(doc, k.id)
+            done_sum += sub["done"]
+            tot_sum += sub["total"]
+        pct = round(done_sum / max(tot_sum, 1) * 100.0, 1)
+        return {"done": done_sum, "total": tot_sum, "pct": pct}
+
+    # --- Node mutations ----------------------------------------------------
+
+    def add_node(
+        self,
+        title: str,
+        *,
+        parent_id: str | None = None,
+        node_id: str | None = None,
+        priority: str = "P1",
+        owner: str = "agent",
+        summary: str = "",
+        acceptance_criteria: list[str] | None = None,
+        depends_on: list[str] | None = None,
+        tags: list[str] | None = None,
+        status: str = "pending",
+    ) -> TaskNode:
+        doc = self.store.load()
+        if priority not in VALID_PRIORITIES:
+            raise ValueError(f"Invalid priority {priority!r}; expected {VALID_PRIORITIES}")
+        if status not in VALID_STATUSES:
+            raise ValueError(f"Invalid status {status!r}; expected {VALID_STATUSES}")
+        if parent_id is not None and parent_id not in doc.nodes:
+            raise KeyError(f"Parent node {parent_id!r} not found")
+        nid = node_id or f"T-{doc.next_seq}"
+        if nid in doc.nodes:
+            raise ValueError(f"Node id {nid!r} already exists")
+        deps = list(depends_on or [])
+        for dep in deps:
+            if dep not in doc.nodes:
+                raise KeyError(f"Dependency {dep!r} not found")
+        node = TaskNode(
+            id=nid,
+            title=title.strip(),
+            parent_id=parent_id,
+            status=status,
+            priority=priority,
+            owner=owner,
+            summary=summary.strip(),
+            acceptance_criteria=[c.strip() for c in (acceptance_criteria or []) if c.strip()],
+            depends_on=deps,
+            tags=[t.strip() for t in (tags or []) if t.strip()],
+        )
+        doc.nodes[nid] = node
+        doc.next_seq += 1
+        if status == "in_progress":
+            doc.active_node_id = nid
+            if not any(f.node_id == nid for f in doc.focus_stack):
+                doc.focus_stack.append(FocusFrame(node_id=nid, reason="started"))
+        self.store.save(doc, event={"type": "add", "node_id": nid, "parent_id": parent_id, "title": node.title})
+        return node
+
+    def update_node(
+        self,
+        node_id: str,
+        *,
+        title: str | None = None,
+        priority: str | None = None,
+        owner: str | None = None,
+        summary: str | None = None,
+        status: str | None = None,
+        blocked_reason: str | None = None,
+        parent_id: str | None = None,
+    ) -> TaskNode:
+        doc = self.store.load()
+        node = self._require(doc, node_id)
+        if title is not None:
+            node.title = title.strip()
+        if priority is not None:
+            if priority not in VALID_PRIORITIES:
+                raise ValueError(f"Invalid priority {priority!r}")
+            node.priority = priority
+        if owner is not None:
+            node.owner = owner
+        if summary is not None:
+            node.summary = summary.strip()
+        if status is not None:
+            if status not in VALID_STATUSES:
+                raise ValueError(f"Invalid status {status!r}")
+            node.status = status
+        if blocked_reason is not None:
+            node.blocked_reason = blocked_reason.strip()
+        if parent_id is not None:
+            if parent_id == node_id or parent_id not in doc.nodes:
+                raise ValueError(f"Invalid parent_id {parent_id!r}")
+            if node_id in [x.id for x in self.lineage_of(doc, parent_id)]:
+                raise ValueError("Reparenting would create a tree cycle")
+            node.parent_id = parent_id
+        node.updated_at = utc_now()
+        self.store.save(doc, event={"type": "update", "node_id": node_id, "status": node.status, "priority": node.priority})
+        return node
+
+    def add_dependency(self, node_id: str, dep_id: str) -> TaskNode:
+        doc = self.store.load()
+        node = self._require(doc, node_id)
+        self._require(doc, dep_id)
+        if node_id == dep_id or self._has_dep_cycle(doc, node_id, dep_id):
+            raise ValueError(f"Dependency {node_id} -> {dep_id} creates a cycle")
+        if dep_id not in node.depends_on:
+            node.depends_on.append(dep_id)
+            node.updated_at = utc_now()
+            self.store.save(doc, event={"type": "dep_add", "node_id": node_id, "dep_id": dep_id})
+        return node
+
+    # --- Focus / Interrupt Preemption Stack --------------------------------
+
+    def push_focus(
+        self,
+        node_id: str,
+        *,
+        reason: str = "",
+        checkpoint_summary: str = "",
+        checkpoint_next: str = "",
+        artifacts: list[str] | None = None,
+    ) -> TaskNode:
+        """Switch active focus to `node_id`, automatically preempting & checkpointing the previous focus."""
+        doc = self.store.load()
+        target = self._require(doc, node_id)
+        if target.status in TERMINAL_STATUSES:
+            raise ValueError(f"Cannot push focus onto terminal node {node_id} ({target.status})")
+        prev_id = doc.active_node_id or ""
+        if prev_id and prev_id != node_id and prev_id in doc.nodes:
+            prev = doc.nodes[prev_id]
+            if prev.status == "in_progress":
+                prev.status = "preempted"
+            if checkpoint_summary or checkpoint_next or artifacts:
+                prev.checkpoint = Checkpoint(
+                    summary=checkpoint_summary or (prev.checkpoint.summary if prev.checkpoint else ""),
+                    next_action=checkpoint_next or (prev.checkpoint.next_action if prev.checkpoint else ""),
+                    artifacts=list(artifacts) if artifacts else (prev.checkpoint.artifacts if prev.checkpoint else []),
+                )
+            elif prev.checkpoint is None:
+                prev.checkpoint = Checkpoint(summary=f"Preempted by {node_id}: {reason or target.title}")
+            prev.updated_at = utc_now()
+            if not doc.focus_stack or doc.focus_stack[-1].node_id != prev_id:
+                doc.focus_stack.append(FocusFrame(node_id=prev_id, reason="auto-captured"))
+
+        # Deduplicate target if already on stack, then push to top
+        doc.focus_stack = [f for f in doc.focus_stack if f.node_id != node_id]
+        doc.focus_stack.append(FocusFrame(node_id=node_id, reason=reason, preempted_node_id=prev_id))
+        target.status = "in_progress"
+        target.updated_at = utc_now()
+        doc.active_node_id = node_id
+        self.store.save(doc, event={"type": "focus_push", "node_id": node_id, "preempted": prev_id, "reason": reason})
+        return target
+
+    def pop_focus(self, *, note: str = "") -> str | None:
+        """Pop the top focus frame and restore the most recent non-terminal suspended node."""
+        doc = self.store.load()
+        popped = doc.focus_stack.pop().node_id if doc.focus_stack else doc.active_node_id
+        if popped and popped in doc.nodes and doc.nodes[popped].status == "in_progress":
+            doc.nodes[popped].status = "paused"
+            doc.nodes[popped].updated_at = utc_now()
+        restored: str | None = None
+        while doc.focus_stack:
+            cand = doc.focus_stack[-1].node_id
+            if cand in doc.nodes and doc.nodes[cand].status not in TERMINAL_STATUSES:
+                doc.nodes[cand].status = "in_progress"
+                doc.nodes[cand].updated_at = utc_now()
+                restored = cand
+                break
+            doc.focus_stack.pop()
+        doc.active_node_id = restored
+        self.store.save(doc, event={"type": "focus_pop", "popped": popped, "restored": restored, "note": note})
+        return restored
+
+    def save_checkpoint(
+        self, node_id: str, summary: str, next_action: str = "", artifacts: list[str] | None = None
+    ) -> TaskNode:
+        doc = self.store.load()
+        node = self._require(doc, node_id)
+        node.checkpoint = Checkpoint(summary=summary.strip(), next_action=next_action.strip(), artifacts=list(artifacts or []))
+        node.updated_at = utc_now()
+        self.store.save(doc, event={"type": "checkpoint", "node_id": node_id, "summary": summary[:120]})
+        return node
+
+    def complete_node(self, node_id: str, *, evidence: str = "", ref: str = "", force: bool = False) -> TaskNode:
+        doc = self.store.load()
+        node = self._require(doc, node_id)
+        if node.acceptance_criteria and not evidence.strip() and not node.evidence and not force:
+            raise ValueError(
+                f"Node {node_id} has acceptance criteria ({len(node.acceptance_criteria)}); "
+                "provide --evidence to satisfy the completion gate (or pass force=True)."
+            )
+        if evidence.strip():
+            node.evidence.append(EvidenceItem(note=evidence.strip(), ref=ref.strip()))
+        node.status = "done"
+        node.blocked_reason = ""
+        node.updated_at = utc_now()
+        self.store.save(doc, event={"type": "done", "node_id": node_id, "evidence": evidence[:120], "ref": ref})
+        return node
+
+    def upsert_handle(
+        self, node_id: str, handle_id: str, kind: str, label: str, *, status: str = "running", ref: str = ""
+    ) -> AsyncHandle:
+        doc = self.store.load()
+        node = self._require(doc, node_id)
+        for h in node.async_handles:
+            if h.handle_id == handle_id:
+                h.kind, h.label, h.status, h.ref, h.updated_at = kind, label, status, ref, utc_now()
+                node.updated_at = utc_now()
+                self.store.save(doc, event={"type": "handle_update", "node_id": node_id, "handle_id": handle_id, "status": status})
+                return h
+        h = AsyncHandle(handle_id=handle_id, kind=kind, label=label, status=status, ref=ref)
+        node.async_handles.append(h)
+        node.updated_at = utc_now()
+        self.store.save(doc, event={"type": "handle_add", "node_id": node_id, "handle_id": handle_id, "status": status})
+        return h
+
+    # --- Human Inbox (asynchronous human -> agent steering) ----------------
+
+    def add_human_note(self, node_id: str, text: str, *, author: str = "human", action: str = "comment") -> HumanNote:
+        doc = self.store.load()
+        if node_id and node_id not in doc.nodes:
+            raise KeyError(f"Node {node_id!r} not found")
+        nid = f"N-{doc.next_note_seq}"
+        doc.next_note_seq += 1
+        note = HumanNote(note_id=nid, node_id=node_id, author=author, text=text.strip(), action=action)
+        doc.human_inbox.append(note)
+        self.store.save(doc, event={"type": "human_note", "note_id": nid, "node_id": node_id, "action": action})
+        return note
+
+    def ack_human_note(self, note_id: str) -> HumanNote:
+        doc = self.store.load()
+        for n in doc.human_inbox:
+            if n.note_id == note_id:
+                n.acked = True
+                n.acked_at = utc_now()
+                self.store.save(doc, event={"type": "human_note_ack", "note_id": note_id})
+                return n
+        raise KeyError(f"Human note {note_id!r} not found")
+
+    # --- Compaction-Proof Resume Packet & Views ----------------------------
+
+    def build_resume_packet(self) -> dict[str, Any]:
+        """Return bounded, structured state needed to survive context compaction cleanly."""
+        doc = self.store.load()
+        active_id = doc.active_node_id
+        active_node = doc.nodes.get(active_id) if active_id else None
+        lineage = self.lineage_of(doc, active_id) if active_node else []
+        suspended: list[dict[str, Any]] = []
+        for frame in reversed(doc.focus_stack):
+            if frame.node_id == active_id:
+                continue
+            n = doc.nodes.get(frame.node_id)
+            if not n or n.status in TERMINAL_STATUSES:
+                continue
+            suspended.append({
+                "id": n.id,
+                "title": n.title,
+                "status": n.status,
+                "priority": n.priority,
+                "checkpoint": n.checkpoint.summary if n.checkpoint else "",
+                "next_action": n.checkpoint.next_action if n.checkpoint else "",
+                "reason": frame.reason,
+            })
+        handles: list[dict[str, Any]] = []
+        for n in doc.nodes.values():
+            for h in n.async_handles:
+                if h.status in ("running", "waiting"):
+                    handles.append({"node_id": n.id, "node_title": n.title, "handle_id": h.handle_id, "kind": h.kind, "label": h.label, "status": h.status, "ref": h.ref})
+        unread = [
+            {"note_id": x.note_id, "node_id": x.node_id, "author": x.author, "action": x.action, "text": x.text, "created_at": x.created_at}
+            for x in doc.human_inbox if not x.acked
+        ]
+        ready = [
+            {"id": n.id, "title": n.title, "priority": n.priority, "parent_id": n.parent_id}
+            for n in sorted(doc.nodes.values(), key=lambda x: (VALID_PRIORITIES.index(x.priority), x.id))
+            if self.is_ready(doc, n) and not self.children_of(doc, n.id)
+        ][:8]
+        counts = {s: sum(1 for n in doc.nodes.values() if n.status == s) for s in VALID_STATUSES}
+        return {
+            "project": doc.project,
+            "updated_at": doc.updated_at,
+            "counts": counts,
+            "active": active_node.to_dict() if active_node else None,
+            "active_lineage": [{"id": x.id, "title": x.title, "status": x.status} for x in lineage],
+            "suspended_stack": suspended,
+            "running_handles": handles,
+            "unread_human_notes": unread,
+            "ready_queue": ready,
+        }
+
+    def render_resume_markdown(self) -> str:
+        """Compact (<600 tokens) prompt-ready recovery summary after context compaction."""
+        p = self.build_resume_packet()
+        lines = [f"# Task-Tree Resume: {p['project']} (updated {p['updated_at']})"]
+        c = p["counts"]
+        lines.append(
+            f"Summary: {c['done']} done | {c['in_progress']} active | {c['preempted']} preempted | "
+            f"{c['blocked']} blocked | {c['pending']} pending | {c['paused']} paused"
+        )
+        if p["unread_human_notes"]:
+            lines.append("\n## Unread Human Inbox (Read First!)")
+            for n in p["unread_human_notes"]:
+                lines.append(f"- [{n['note_id']}] ({n['action']}) on `{n['node_id'] or 'ROOT'}`: {n['text']}")
+        if p["active"]:
+            chain = " -> ".join(f"{x['id']} {x['title']}" for x in p["active_lineage"])
+            lines.append(f"\n## Active Focus\n- Lineage: {chain}")
+            cp = p["active"].get("checkpoint") or {}
+            if cp.get("next_action"):
+                lines.append(f"- Next Action: {cp['next_action']}")
+        if p["suspended_stack"]:
+            lines.append("\n## Preempted / Suspended Focus Stack (Pop to Resume)")
+            for i, s in enumerate(p["suspended_stack"], 1):
+                lines.append(f"- #{i} [{s['priority']}] `{s['id']}` {s['title']} ({s['status']})")
+                if s["checkpoint"]:
+                    lines.append(f"  - Checkpoint: {s['checkpoint']}")
+                if s["next_action"]:
+                    lines.append(f"  - Resume Next: {s['next_action']}")
+        if p["running_handles"]:
+            lines.append("\n## Running Async Handles")
+            for h in p["running_handles"]:
+                lines.append(f"- `{h['handle_id']}` [{h['kind']}:{h['status']}] on `{h['node_id']}` — {h['label']} ({h['ref']})")
+        if p["ready_queue"]:
+            lines.append("\n## Top Ready Leaf Tasks")
+            for r in p["ready_queue"][:5]:
+                lines.append(f"- [{r['priority']}] `{r['id']}` {r['title']}")
+        return "\n".join(lines)
+
+    def render_ascii_tree(self) -> str:
+        doc = self.store.load()
+        icons = {"done": "✓", "in_progress": "▶", "preempted": "⏸", "blocked": "✖", "paused": "◌", "pending": "○", "cancelled": "–"}
+        lines = [f"{doc.project}  (active: {doc.active_node_id or 'none'}, stack: {[f.node_id for f in doc.focus_stack]})"]
+
+        def walk(pid: str | None, prefix: str) -> None:
+            kids = self.children_of(doc, pid)
+            for idx, n in enumerate(kids):
+                last = idx == len(kids) - 1
+                branch = "└── " if last else "├── "
+                prog = self.rollup_progress(doc, n.id)
+                pct_s = f" [{prog['done']}/{prog['total']}]" if self.children_of(doc, n.id) else ""
+                star = " ★ACTIVE" if n.id == doc.active_node_id else ""
+                lines.append(f"{prefix}{branch}{icons.get(n.status, '?')} [{n.priority}] {n.id} {n.title} ({n.status}){pct_s}{star}")
+                walk(n.id, prefix + ("    " if last else "│   "))
+
+        walk(None, "")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _require(doc: TreeDoc, node_id: str) -> TaskNode:
+        if node_id not in doc.nodes:
+            raise KeyError(f"Node {node_id!r} not found")
+        return doc.nodes[node_id]

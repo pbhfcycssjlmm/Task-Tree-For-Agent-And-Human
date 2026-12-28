@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "task-tree-for-agent-and-human"
+version = "0.1.0"
+description = "Git-native hierarchical task tree with Focus/Interrupt preemption stack, compaction-proof resume, and Human Live Web UI."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.9"
+authors = [{name = "pbhfcycssjlmm", email = "813145380@qq.com"}]
+dependencies = []
+
+[project.scripts]
+tt = "task_tree.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["task_tree*"]

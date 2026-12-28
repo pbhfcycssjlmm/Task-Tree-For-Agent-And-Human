@@ -1,0 +1,37 @@
+Task-Tree-For-Agent-And-Human
+Copyright 2026 Task-Tree-For-Agent-And-Human Contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Prior Art & Open-Source Attribution
+-----------------------------------
+This project builds incrementally on ideas popularized by the open-source
+coding-agent task management ecosystem and intentionally avoids duplicating
+their full scope:
+
+- Beads (https://github.com/steveyegge/beads, MIT License, by Steve Yegge):
+  Pioneered Git-native, agent-friendly JSONL issue/dependency tracking and the
+  `ready` queue paradigm. We provide a bidirectional `.beads/issues.jsonl`
+  import/export adapter for interoperability.
+- task-tree-mcp (https://github.com/krlohnes/task-tree-mcp, MIT License):
+  Introduced root-to-leaf Lineage Injection and explicit Completion Criteria
+  validation for hierarchical agent tasks.
+- Claude Task Master (https://github.com/eyaltoledano/claude-task-master):
+  Demonstrated structured goal decomposition for coding assistants.
+- Vibe Kanban (https://github.com/BloopAI/vibe-kanban, Apache-2.0 License):
+  Demonstrated visual human oversight for parallel AI coding agents.
+
+Incremental Contributions of This Repository
+--------------------------------------------
+1. Explicit Focus/Interrupt Preemption Stack (`push` / `pop` with automatic
+   checkpoint snapshots) for mid-flight topic switches and urgent interrupts.
+2. Compaction-proof bounded-token `resume` rendering combining active lineage,
+   suspended preemption stack, external async handles, and unread Human Inbox.
+3. Zero-dependency live & static-snapshot Human Web UI with asynchronous
+   Human Inbox annotations and priority overrides.
+4. Pure-stdlib Git-diffable JSON + append-only JSONL event audit storage with
+   `beads` interoperability and stdio MCP support.
