@@ -169,6 +169,15 @@
     return toggledChecklists.has(n.id) ? !defOpen : defOpen;
   }
 
+  function renderTriggerChip(n) {
+    const by = n && n.metadata && n.metadata.trigger_by;
+    const rule = n && n.metadata && n.metadata.trigger_rule;
+    if (!by && !rule) return '';
+    const lbl = String(by || '条件触发').trim();
+    const tip = rule ? `触发主体：${lbl}\n唤醒条件：${rule}` : `触发主体：${lbl}`;
+    return `<span class="trigger-chip" title="${esc(tip)}">⚡ ${esc(lbl)}</span>`;
+  }
+
   function renderModelChip(n) {
     const raw = n && n.metadata && (n.metadata.model || n.metadata.worker_model);
     if (!raw) return '';
@@ -505,6 +514,7 @@
         chkTag = `<button type="button" class="chk-mini${passed === chkItems.length ? ' all-pass' : ''}${chkOpen ? ' is-open' : ''}" data-toggle-chk="${esc(n.id)}" aria-expanded="${chkOpen ? 'true' : 'false'}" title="点击展开/收起门禁明细（${passed}/${chkItems.length}）&#10;${esc(tipLines)}">门禁 ${passed}/${chkItems.length} <span class="chk-caret">${chkOpen ? '▴' : '▾'}</span></button>`;
       }
       const depTag = renderDepBadge(nodes, n);
+      const trigTag = renderTriggerChip(n);
       const modelTag = renderModelChip(n);
       let pathPill = '';
       if (allKids.length >= 2 && statusFilter !== 'all') {
@@ -541,7 +551,7 @@
         `<div class="node-main">` +
         `<span class="node-lead">${twisty}<span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="node-id">${esc(n.id)}</span>${focusDot}</span>` +
         `<span class="node-title">${esc(n.title)}</span>` +
-        `<span class="node-meta">${ctxTag}${prog}${pathPill}${chkTag}${depTag}${modelTag}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span><span class="owner-tag">${esc(n.owner)}</span>${updTag}</span>` +
+        `<span class="node-meta">${ctxTag}${prog}${pathPill}${chkTag}${depTag}${trigTag}${modelTag}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span><span class="owner-tag">${esc(n.owner)}</span>${updTag}</span>` +
         `</div>${handlesRow}${chkInlineRow}${pathPanelHtml}</div>` +
         (!isCol ? buildBranch(n.id, isTerminal(n)) : '') + '</li>';
     }
@@ -606,11 +616,12 @@
           chkHtml = `<button type="button" class="chk-mini${passed === chkItems.length ? ' all-pass' : ''}" data-toggle-chk="${esc(n.id)}" aria-expanded="${open ? 'true' : 'false'}" title="点击展开/收起门禁明细">门禁 ${passed}/${chkItems.length} <span class="chk-caret">${open ? '▴' : '▾'}</span></button>`;
         }
         const depHtml = renderDepBadge(nodes, n);
+        const trigHtml = renderTriggerChip(n);
         const modelHtml = renderModelChip(n);
         const chkBody = renderChkInline(n);
         return `<li class="upnext-row-wrap"><div class="upnext-row${n.id === selectedId ? ' selected' : ''}" data-select="${esc(n.id)}">` +
           `<span class="upnext-left"><span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="node-id">${esc(n.id)}</span><span class="upnext-name">${esc(n.title)}</span></span>` +
-          `<span class="upnext-right">${parentHtml}${chkHtml}${depHtml}${modelHtml}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span></span>` +
+          `<span class="upnext-right">${parentHtml}${chkHtml}${depHtml}${trigHtml}${modelHtml}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span></span>` +
           `</div>${chkBody}</li>`;
       };
       const groups = [];
@@ -702,6 +713,15 @@
       ? `<div class="detail-section"><div class="kv-lbl">阻塞原因</div><div class="blocked-box">${esc(n.blocked_reason)}</div></div>`
       : '';
 
+    const trigBy = n.metadata && n.metadata.trigger_by;
+    const trigRule = n.metadata && n.metadata.trigger_rule;
+    const triggerDetailHtml = (trigBy || trigRule)
+      ? `<div class="detail-section"><div class="kv-lbl">⚡ 触发主体与唤醒条件</div><div class="trigger-box">` +
+        (trigBy ? `<div><strong>由谁触发：</strong>${esc(trigBy)}</div>` : '') +
+        (trigRule ? `<div><strong>触发条件：</strong>${esc(trigRule)}</div>` : '') +
+        `</div></div>`
+      : '';
+
     const depsHtml = (n.depends_on || []).length
       ? `<div class="detail-section"><div class="kv-lbl">前置依赖</div><div class="tag-list">${n.depends_on.map(d => {
           const dn = nodes[d];
@@ -769,7 +789,7 @@
       `<h2 class="detail-title-h2">${esc(n.title)}</h2>` +
       detailActionsHtml +
       `</div>` +
-      tagsHtml + summaryHtml + blockedHtml + depsHtml + cp + handlesHtml + cl + pathStepsDetailHtml + ac + ev;
+      tagsHtml + summaryHtml + blockedHtml + triggerDetailHtml + depsHtml + cp + handlesHtml + cl + pathStepsDetailHtml + ac + ev;
   }
   function renderInbox(tree) {
     const notes = (tree.human_inbox || []).slice().reverse();
