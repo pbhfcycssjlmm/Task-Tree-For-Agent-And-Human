@@ -547,12 +547,15 @@
         ? renderPathStepsHtml(nodes, n.id, selectedId)
         : '';
 
+      const subChips = [ctxTag, prog, pathPill, chkTag, depTag, trigTag, modelTag, `<span class="owner-tag">${esc(n.owner)}</span>`].filter(Boolean).join('');
+      const subMetaRow = subChips ? `<div class="node-submeta">${subChips}</div>` : '';
+
       return `<li class="tree-item"><div class="${cls.join(' ')}" data-select="${esc(n.id)}">` +
         `<div class="node-main">` +
         `<span class="node-lead">${twisty}<span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="node-id">${esc(n.id)}</span>${focusDot}</span>` +
         `<span class="node-title">${esc(n.title)}</span>` +
-        `<span class="node-meta">${ctxTag}${prog}${pathPill}${chkTag}${depTag}${trigTag}${modelTag}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span><span class="owner-tag">${esc(n.owner)}</span>${updTag}</span>` +
-        `</div>${handlesRow}${chkInlineRow}${pathPanelHtml}</div>` +
+        `<span class="node-meta"><span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span>${updTag}</span>` +
+        `</div>${subMetaRow}${handlesRow}${chkInlineRow}${pathPanelHtml}</div>` +
         (!isCol ? buildBranch(n.id, isTerminal(n)) : '') + '</li>';
     }
 
@@ -619,10 +622,12 @@
         const trigHtml = renderTriggerChip(n);
         const modelHtml = renderModelChip(n);
         const chkBody = renderChkInline(n);
+        const metaChips = [parentHtml, chkHtml, depHtml, trigHtml, modelHtml].filter(Boolean).join('');
+        const metaRow = metaChips ? `<div class="upnext-meta">${metaChips}</div>` : '';
         return `<li class="upnext-row-wrap"><div class="upnext-row${n.id === selectedId ? ' selected' : ''}" data-select="${esc(n.id)}">` +
-          `<span class="upnext-left"><span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="node-id">${esc(n.id)}</span><span class="upnext-name">${esc(n.title)}</span></span>` +
-          `<span class="upnext-right">${parentHtml}${chkHtml}${depHtml}${trigHtml}${modelHtml}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span></span>` +
-          `</div>${chkBody}</li>`;
+          `<div class="upnext-top"><span class="upnext-left"><span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="node-id">${esc(n.id)}</span><span class="upnext-name">${esc(n.title)}</span></span>` +
+          `<span class="upnext-status"><span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span></span></div>` +
+          `${metaRow}</div>${chkBody}</li>`;
       };
       const groups = [];
       if (pendingList.length) {
