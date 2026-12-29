@@ -359,6 +359,16 @@
       const prog = allKids.length
         ? `<span class="prog-mini" title="子任务完成度：${rp.done}/${rp.total}（${rp.pct}%，随探索动态新增）"><span class="prog-track"><span class="prog-fill" style="width:${rp.pct}%"></span></span>${rp.done}/${rp.total}</span>`
         : '';
+      const chkItems = n.checklist || [];
+      let chkTag = '';
+      if (chkItems.length) {
+        const passed = chkItems.filter(c => c.status === 'pass' || c.status === 'skipped').length;
+        const tipLines = chkItems.map(c => `${c.status === 'pass' ? '✓' : '○'} ${c.label || c.key}`).join('\n');
+        chkTag = `<span class="chk-mini${passed === chkItems.length ? ' all-pass' : ''}" title="验收门禁（${passed}/${chkItems.length}）&#10;${esc(tipLines)}">门禁 ${passed}/${chkItems.length}</span>`;
+      }
+      const depTag = (n.depends_on || []).length && n.status !== 'done'
+        ? `<span class="dep-mini" title="前置依赖任务：${esc((n.depends_on || []).join(', '))}">等 ${esc((n.depends_on || []).join(','))}</span>`
+        : '';
       const latestIso = latestProgressIso(nodes, n.id);
       const updTag = latestIso
         ? `<span class="node-updated" title="最新进度更新：${esc(fmtLocalTime(latestIso))} UTC+8">${SVG_CLOCK}<span>${esc(fmtShortTime(latestIso))}</span></span>`
@@ -382,7 +392,7 @@
         `<div class="node-main">` +
         `<span class="node-lead">${twisty}<span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="node-id">${esc(n.id)}</span>${focusDot}</span>` +
         `<span class="node-title">${esc(n.title)}</span>` +
-        `<span class="node-meta">${ctxTag}${prog}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span><span class="owner-tag">${esc(n.owner)}</span>${updTag}</span>` +
+        `<span class="node-meta">${ctxTag}${prog}${chkTag}${depTag}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span><span class="owner-tag">${esc(n.owner)}</span>${updTag}</span>` +
         `</div>${handlesRow}</div>` +
         (!isCol ? buildBranch(n.id, isTerminal(n)) : '') + '</li>';
     }
@@ -425,9 +435,43 @@
       html += '</ul>';
       return html;
     }
+    function buildUpNextTray() {
+      if (statusFilter !== 'active' || searchQ) return '';
+      const queued = Object.values(nodes)
+        .filter(n => n.status === 'pending' || (n.status === 'paused' && childrenOf(nodes, n.id).length === 0))
+        .sort((a, b) =>
+          (a.status === 'pending' ? 0 : 1) - (b.status === 'pending' ? 0 : 1) ||
+          (PRIO_ORD[a.priority] ?? 9) - (PRIO_ORD[b.priority] ?? 9) ||
+          String(a.id).localeCompare(String(b.id), undefined, { numeric: true })
+        );
+      if (!queued.length) return '';
+      const rows = queued.map(n => {
+        const parent = n.parent_id && nodes[n.parent_id] ? nodes[n.parent_id] : null;
+        const parentHtml = parent ? `<span class="upnext-parent" title="所属主干：${esc(parent.id)} ${esc(parent.title)}">归属 ${esc(parent.id)}</span>` : '';
+        const chkItems = n.checklist || [];
+        let chkHtml = '';
+        if (chkItems.length) {
+          const passed = chkItems.filter(c => c.status === 'pass' || c.status === 'skipped').length;
+          chkHtml = `<span class="chk-mini${passed === chkItems.length ? ' all-pass' : ''}">门禁 ${passed}/${chkItems.length}</span>`;
+        }
+        const depHtml = (n.depends_on || []).length
+          ? `<span class="dep-mini">等 ${esc(n.depends_on.join(','))}</span>`
+          : '';
+        return `<li class="upnext-row${n.id === selectedId ? ' selected' : ''}" data-select="${esc(n.id)}">` +
+          `<span class="upnext-left"><span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="node-id">${esc(n.id)}</span><span class="upnext-name">${esc(n.title)}</span></span>` +
+          `<span class="upnext-right">${parentHtml}${chkHtml}${depHtml}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span></span>` +
+          `</li>`;
+      }).join('');
+      return `<div class="upnext-tray">` +
+        `<div class="upnext-head">` +
+        `<span class="upnext-title">即将开展 / 待命队列 <span class="upnext-cnt">${queued.length}</span></span>` +
+        `<button type="button" class="upnext-more" data-set-filter="queued">切换到完整「待办/暂停」 →</button>` +
+        `</div><ul class="upnext-list">${rows}</ul></div>`;
+    }
+
     const treeHtml = buildBranch(null, false);
     if (treeHtml) {
-      rootEl.innerHTML = treeHtml;
+      rootEl.innerHTML = treeHtml + buildUpNextTray();
     } else if (totalNodes === 0) {
       rootEl.innerHTML = '<div class="empty-hint">任务树为空，使用 tt add 添加首个任务节点</div>';
     } else {
