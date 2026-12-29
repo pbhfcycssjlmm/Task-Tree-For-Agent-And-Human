@@ -882,7 +882,23 @@
           const items = Array.isArray(panel.items) && panel.items.length
             ? '<div class="res-grid">' + panel.items.map(it => {
                 const rowCls = it.tone ? 'res-' + esc(it.tone) : '';
-                return `<div class="res-row ${rowCls}"><div><strong>${esc(it.label || '')}</strong>${it.tag ? ` <span class="owner-tag">${esc(it.tag)}</span>` : ''}${it.detail ? `<div class="stack-meta">${esc(it.detail)}</div>` : ''}</div></div>`;
+                const rawIds = Array.isArray(it.node_ids) ? it.node_ids : (it.node_id ? [it.node_id] : []);
+                const nodesMap = tree.nodes || {};
+                const nodeLinks = rawIds.length
+                  ? '<div class="ext-node-links">' + rawIds.map(nid => {
+                      const tn = nodesMap[nid];
+                      if (!tn) return `<span class="ext-node-pill mono">${esc(nid)}</span>`;
+                      const stZh = ST_ZH[tn.status] || tn.status;
+                      const mRaw = tn.metadata && (tn.metadata.model || tn.metadata.worker_model);
+                      const mShort = mRaw ? String(mRaw).replace(/^Gemini\s+/i, '').replace(/\s*\((High|Medium|Low|XHigh)\)/i, ' $1') : '';
+                      const liveH = (tn.async_handles || []).filter(h => h.status === 'running' || h.status === 'waiting').length;
+                      const hBadge = liveH > 0 ? `<span class="ext-node-live" title="${liveH} 个运行中 Agent/句柄">●${liveH}</span>` : '';
+                      const mBadge = mShort ? `<span class="ext-node-model">${esc(mShort)}</span>` : '';
+                      return `<button type="button" class="ext-node-pill st-${esc(tn.status)}" data-jump-node="${esc(nid)}" title="${esc(nid)} · ${esc(tn.title)}（${esc(stZh)}${mRaw ? ' · ' + esc(mRaw) : ''}${liveH ? ' · ' + liveH + ' 运行中' : ''}）">` +
+                        `<span class="mono">${esc(nid)}</span><span>${esc(stZh)}</span>${mBadge}${hBadge}</button>`;
+                    }).join('') + '</div>'
+                  : '';
+                return `<div class="res-row ${rowCls}"><div class="res-row-body"><strong>${esc(it.label || '')}</strong>${it.tag ? ` <span class="owner-tag">${esc(it.tag)}</span>` : ''}${it.detail ? `<div class="stack-meta">${esc(it.detail)}</div>` : ''}${nodeLinks}</div></div>`;
               }).join('') + '</div>'
             : '';
           return `<div class="ext-block" id="ext-panel-${esc(safeDomId(k))}">` +

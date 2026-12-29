@@ -674,6 +674,23 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .res-row.res-excluded { background: var(--err-soft); border-color: var(--err-border); color: var(--err); }
 .res-row.res-idle { background: var(--ok-soft); border-color: var(--ok-border); color: var(--ok); }
 .res-row.res-maintenance { background: var(--warn-soft); border-color: var(--warn-border); color: var(--warn); }
+.res-row-body { min-width: 0; width: 100%; }
+.ext-node-links { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 6px; }
+.ext-node-pill {
+  display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 6px;
+  font-size: 11px; font-weight: 600; cursor: pointer; border: 1px solid var(--border-strong);
+  background: var(--surface); color: var(--ink-secondary);
+  transition: border-color 0.12s var(--ease), background 0.12s var(--ease);
+}
+.ext-node-pill:hover { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-ink); }
+.ext-node-pill.st-in_progress { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-ink); }
+.ext-node-pill.st-done { border-color: var(--ok-border); background: var(--ok-soft); color: var(--ok); }
+.ext-node-pill.st-paused, .ext-node-pill.st-pending { border-color: var(--warn-border); background: var(--warn-soft); color: #92400e; }
+.ext-node-model {
+  font-family: var(--mono); font-size: 10px; padding: 0 4px; border-radius: 4px;
+  background: rgba(15, 23, 42, 0.06); color: var(--ink-secondary);
+}
+.ext-node-live { font-family: var(--mono); font-size: 10px; color: var(--ok); font-weight: 700; }
 /* Responsive Degradation (<= 1079px tablet & mobile) */
 @media (max-width: 1079px) {
   .app-shell { height: auto; max-height: none; overflow: visible; }
