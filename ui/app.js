@@ -17,6 +17,7 @@
   const SVG_CHEV = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SVG_LEAF = '<svg width="8" height="8" viewBox="0 0 8 8" fill="none" aria-hidden="true"><circle cx="4" cy="4" r="2" fill="currentColor"/></svg>';
   const SVG_PLAY = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4.5 3L12.5 8L4.5 13V3Z" fill="currentColor"/></svg>';
+  const SVG_CLOCK = '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.6V8.2L10.4 9.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
   const safeDomId = s => String(s || '').replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -356,11 +357,11 @@
         : `<span class="twisty leaf" aria-hidden="true">${SVG_LEAF}</span>`;
       const focusDot = n.id === tree.active_node_id ? '<span class="focus-dot" title="当前焦点"></span>' : '';
       const prog = allKids.length
-        ? `<span class="prog-mini" title="已完成 ${rp.done} / 总计 ${rp.total} 个子任务（随探索动态新增）"><span class="prog-track"><span class="prog-fill" style="width:${rp.pct}%"></span></span>子任务 ${rp.done}/${rp.total}</span>`
+        ? `<span class="prog-mini" title="子任务完成度：${rp.done}/${rp.total}（${rp.pct}%，随探索动态新增）"><span class="prog-track"><span class="prog-fill" style="width:${rp.pct}%"></span></span>${rp.done}/${rp.total}</span>`
         : '';
       const latestIso = latestProgressIso(nodes, n.id);
       const updTag = latestIso
-        ? `<span class="node-updated mono" title="最新进度更新：${esc(fmtLocalTime(latestIso))} UTC+8">更新 ${esc(fmtShortTime(latestIso))}</span>`
+        ? `<span class="node-updated" title="最新进度更新：${esc(fmtLocalTime(latestIso))} UTC+8">${SVG_CLOCK}<span>${esc(fmtShortTime(latestIso))}</span></span>`
         : '';
       const ctxTag = !directMatch ? '<span class="ctx-tag">路径</span>' : '';
 
@@ -381,7 +382,7 @@
         `<div class="node-main">` +
         `<span class="node-lead">${twisty}<span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="node-id">${esc(n.id)}</span>${focusDot}</span>` +
         `<span class="node-title">${esc(n.title)}</span>` +
-        `<span class="node-meta">${ctxTag}${prog}${updTag}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span><span class="owner-tag">${esc(n.owner)}</span></span>` +
+        `<span class="node-meta">${ctxTag}${prog}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span><span class="owner-tag">${esc(n.owner)}</span>${updTag}</span>` +
         `</div>${handlesRow}</div>` +
         (!isCol ? buildBranch(n.id, isTerminal(n)) : '') + '</li>';
     }
@@ -533,7 +534,7 @@
 
     const latestIso = latestProgressIso(nodes, n.id);
     const detailUpdHtml = latestIso
-      ? `<span class="detail-updated mono" title="创建：${esc(fmtLocalTime(n.created_at))} UTC+8&#10;最新进度：${esc(fmtLocalTime(latestIso))} UTC+8">更新 ${esc(fmtShortTime(latestIso))}</span>`
+      ? `<span class="detail-updated" title="创建：${esc(fmtLocalTime(n.created_at))} UTC+8&#10;最新进度：${esc(fmtLocalTime(latestIso))} UTC+8">${SVG_CLOCK}<span>${esc(fmtShortTime(latestIso))}</span></span>`
       : '';
     el.innerHTML =
       `<div class="detail-header">` +

@@ -263,16 +263,25 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   white-space: nowrap;
 }
 .node-updated, .detail-updated {
+  display: inline-flex; align-items: center; gap: 3px;
   font-size: 11px; color: var(--ink-soft); font-variant-numeric: tabular-nums;
-  white-space: nowrap; line-height: 1.55;
+  white-space: nowrap; line-height: 1.5; opacity: 0.82;
 }
+.node-updated {
+  margin-left: 4px; padding-left: 8px; border-left: 1px solid var(--border);
+}
+.node-updated svg, .detail-updated svg { flex-shrink: 0; opacity: 0.75; }
+.node-row:hover .node-updated { opacity: 1; color: var(--ink-muted); }
 .detail-updated { margin-left: auto; }
 .prog-mini {
-  display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-family: var(--mono);
-  font-variant-numeric: tabular-nums; color: var(--ink-soft);
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 11px; font-family: var(--mono); font-weight: 600;
+  font-variant-numeric: tabular-nums; color: var(--ok);
+  background: var(--ok-soft); border: 1px solid rgba(22, 163, 74, 0.22);
+  padding: 1px 8px; border-radius: 999px; line-height: 1.45; white-space: nowrap;
 }
 .prog-track {
-  width: 42px; height: 5px; background: var(--border); border-radius: 999px; overflow: hidden;
+  width: 40px; height: 5px; background: rgba(22, 163, 74, 0.18); border-radius: 999px; overflow: hidden;
   display: inline-block;
 }
 .prog-fill { display: block; height: 100%; background: var(--ok-dot); border-radius: 999px; }
