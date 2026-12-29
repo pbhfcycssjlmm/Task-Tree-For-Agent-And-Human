@@ -158,6 +158,76 @@
   let searchQ = '';
   const collapsed = new Set();
   const expandedDoneGroups = new Set();
+  const toggledChecklists = new Set();
+  const expandedPathSteps = new Set();
+  const CHK_ST_ZH = { pass: '已通过', fixed: '已修复', deferred: '已延后', fail: '失败', pending: '待完成' };
+
+  function isChecklistOpen(n) {
+    const items = (n && n.checklist) || [];
+    if (!items.length) return false;
+    const defOpen = ACTIVE_STATUSES.has(n.status) && items.length <= 5;
+    return toggledChecklists.has(n.id) ? !defOpen : defOpen;
+  }
+
+  function renderDepBadge(nodes, n) {
+    const deps = (n && n.depends_on) || [];
+    if (!deps.length || isTerminal(n)) return '';
+    const unmet = deps.filter(d => !isTerminal(nodes[d]));
+    const met = deps.filter(d => isTerminal(nodes[d]));
+    if (unmet.length) {
+      const tip = unmet.map(d => {
+        const dn = nodes[d];
+        return dn ? `${d}（${ST_ZH[dn.status] || dn.status}）：${dn.title}` : d;
+      }).join('\n');
+      return `<span class="dep-mini" title="阻塞中前置依赖：\n${esc(tip)}">等 ${esc(unmet.join(','))}</span>`;
+    }
+    const metTip = met.map(d => {
+      const dn = nodes[d];
+      return dn ? `✓ ${d}（已完成）：${dn.title}` : `✓ ${d}`;
+    }).join('\n');
+    return `<span class="dep-mini dep-met" title="前置依赖已全部满足：\n${esc(metTip)}">✓ ${esc(met.join(','))} 已就绪</span>`;
+  }
+
+  function renderChkInline(n) {
+    const items = (n && n.checklist) || [];
+    if (!items.length || !isChecklistOpen(n)) return '';
+    return `<div class="node-chk-list">` + items.map(c => {
+      const isDone = CHECK_DONE_STATUSES.has(c.status);
+      const cls = isDone ? 'is-pass' : (c.status === 'fail' ? 'is-fail' : 'is-pending');
+      const stZh = CHK_ST_ZH[c.status] || c.status;
+      const noteHtml = c.note ? `<span class="chk-item-note" title="${esc(c.note)}">— ${esc(c.note)}</span>` : '';
+      return `<div class="chk-item ${cls}"><span class="chk-glyph" aria-hidden="true">${checkGlyph(c.status)}</span>` +
+        `<span class="chk-item-lbl">${esc(c.label || c.key)}</span>` +
+        `<span class="chk-item-st">${esc(stZh)}</span>${noteHtml}</div>`;
+    }).join('') + `</div>`;
+  }
+
+  function renderPathStepsHtml(nodes, parentId, highlightId) {
+    const kids = childrenOf(nodes, parentId);
+    if (kids.length < 2) return '';
+    const buckets = [
+      { key: 'active', label: '进行中', cls: 'b-active', list: kids.filter(k => statusBucket(k.status) === 'active') },
+      { key: 'queued', label: '未完成 / 待命', cls: 'b-queued', list: kids.filter(k => statusBucket(k.status) === 'queued') },
+      { key: 'done', label: '已完成', cls: 'b-done', list: kids.filter(k => statusBucket(k.status) === 'done') },
+    ].filter(b => b.list.length > 0);
+    return `<div class="path-steps-panel">` + buckets.map(b =>
+      `<div class="path-band ${b.cls}">` +
+      `<div class="path-band-head"><span class="path-band-dot"></span><span>${esc(b.label)}</span><span class="path-band-cnt">${b.list.length}</span></div>` +
+      `<ul class="path-step-list">` + b.list.map(k => {
+        const chk = k.checklist || [];
+        const chkTag = chk.length
+          ? `<span class="chk-mini-sm">${chk.filter(c => CHECK_DONE_STATUSES.has(c.status)).length}/${chk.length}</span>`
+          : '';
+        const dep = renderDepBadge(nodes, k);
+        const hi = k.id === highlightId ? ' is-current' : '';
+        return `<li class="path-step-row${hi}" data-jump-node="${esc(k.id)}">` +
+          `<span class="node-id">${esc(k.id)}</span>` +
+          `<span class="path-step-title">${esc(k.title)}</span>` +
+          `<span class="path-step-meta">${chkTag}${dep}<span class="pill st-${esc(k.status)}">${esc(ST_ZH[k.status] || k.status)}</span></span>` +
+          `</li>`;
+      }).join('') + `</ul></div>`
+    ).join('') + `</div>`;
+  }
 
   function statusBucket(st) {
     if (ACTIVE_STATUSES.has(st)) return 'active';
@@ -413,12 +483,19 @@
       let chkTag = '';
       if (chkItems.length) {
         const passed = chkItems.filter(c => CHECK_DONE_STATUSES.has(c.status)).length;
+        const chkOpen = isChecklistOpen(n);
         const tipLines = chkItems.map(c => `${checkGlyph(c.status)} ${c.label || c.key}`).join('\n');
-        chkTag = `<span class="chk-mini${passed === chkItems.length ? ' all-pass' : ''}" title="验收门禁（${passed}/${chkItems.length}）&#10;${esc(tipLines)}">门禁 ${passed}/${chkItems.length}</span>`;
+        chkTag = `<button type="button" class="chk-mini${passed === chkItems.length ? ' all-pass' : ''}${chkOpen ? ' is-open' : ''}" data-toggle-chk="${esc(n.id)}" aria-expanded="${chkOpen ? 'true' : 'false'}" title="点击展开/收起门禁明细（${passed}/${chkItems.length}）&#10;${esc(tipLines)}">门禁 ${passed}/${chkItems.length} <span class="chk-caret">${chkOpen ? '▴' : '▾'}</span></button>`;
       }
-      const depTag = (n.depends_on || []).length && n.status !== 'done'
-        ? `<span class="dep-mini" title="前置依赖任务：${esc((n.depends_on || []).join(', '))}">等 ${esc((n.depends_on || []).join(','))}</span>`
-        : '';
+      const depTag = renderDepBadge(nodes, n);
+      let pathPill = '';
+      if (allKids.length >= 2 && statusFilter !== 'all') {
+        const pDone = allKids.filter(c => statusBucket(c.status) === 'done').length;
+        const pAct = allKids.filter(c => statusBucket(c.status) === 'active').length;
+        const pQ = allKids.filter(c => statusBucket(c.status) === 'queued').length;
+        const pOpen = expandedPathSteps.has(n.id);
+        pathPill = `<button type="button" class="path-pill${pOpen ? ' is-open' : ''}" data-toggle-path="${esc(n.id)}" aria-expanded="${pOpen ? 'true' : 'false'}" title="点击查看本路径全部 ${allKids.length} 个步骤（已完成 ${pDone} · 进行中 ${pAct} · 未完成 ${pQ}）">路径步骤 ✓${pDone} ●${pAct} ○${pQ} <span>${pOpen ? '▴' : '▾'}</span></button>`;
+      }
       const latestIso = latestProgressIso(nodes, n.id);
       const updTag = latestIso
         ? `<span class="node-updated" title="最新进度更新：${esc(fmtLocalWithTz(latestIso))}">${SVG_CLOCK}<span>${esc(fmtShortTime(latestIso))}</span></span>`
@@ -437,13 +514,17 @@
             return `<span class="handle-chip" title="${esc(fullTip)}"><span class="handle-chip-kind">${esc(h.kind)}</span><span class="handle-chip-label">${esc(h.label)}</span>${metaHtml}</span>`;
           }).join('') + '</div>'
         : '';
+      const chkInlineRow = renderChkInline(n);
+      const pathPanelHtml = (allKids.length >= 2 && statusFilter !== 'all' && expandedPathSteps.has(n.id))
+        ? renderPathStepsHtml(nodes, n.id, selectedId)
+        : '';
 
       return `<li class="tree-item"><div class="${cls.join(' ')}" data-select="${esc(n.id)}">` +
         `<div class="node-main">` +
         `<span class="node-lead">${twisty}<span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="node-id">${esc(n.id)}</span>${focusDot}</span>` +
         `<span class="node-title">${esc(n.title)}</span>` +
-        `<span class="node-meta">${ctxTag}${prog}${chkTag}${depTag}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span><span class="owner-tag">${esc(n.owner)}</span>${updTag}</span>` +
-        `</div>${handlesRow}</div>` +
+        `<span class="node-meta">${ctxTag}${prog}${pathPill}${chkTag}${depTag}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span><span class="owner-tag">${esc(n.owner)}</span>${updTag}</span>` +
+        `</div>${handlesRow}${chkInlineRow}${pathPanelHtml}</div>` +
         (!isCol ? buildBranch(n.id, isTerminal(n)) : '') + '</li>';
     }
 
@@ -503,15 +584,15 @@
         let chkHtml = '';
         if (chkItems.length) {
           const passed = chkItems.filter(c => CHECK_DONE_STATUSES.has(c.status)).length;
-          chkHtml = `<span class="chk-mini${passed === chkItems.length ? ' all-pass' : ''}">门禁 ${passed}/${chkItems.length}</span>`;
+          const open = isChecklistOpen(n);
+          chkHtml = `<button type="button" class="chk-mini${passed === chkItems.length ? ' all-pass' : ''}" data-toggle-chk="${esc(n.id)}" aria-expanded="${open ? 'true' : 'false'}" title="点击展开/收起门禁明细">门禁 ${passed}/${chkItems.length} <span class="chk-caret">${open ? '▴' : '▾'}</span></button>`;
         }
-        const depHtml = (n.depends_on || []).length
-          ? `<span class="dep-mini">等 ${esc(n.depends_on.join(','))}</span>`
-          : '';
-        return `<li class="upnext-row${n.id === selectedId ? ' selected' : ''}" data-select="${esc(n.id)}">` +
+        const depHtml = renderDepBadge(nodes, n);
+        const chkBody = renderChkInline(n);
+        return `<li class="upnext-row-wrap"><div class="upnext-row${n.id === selectedId ? ' selected' : ''}" data-select="${esc(n.id)}">` +
           `<span class="upnext-left"><span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="node-id">${esc(n.id)}</span><span class="upnext-name">${esc(n.title)}</span></span>` +
           `<span class="upnext-right">${parentHtml}${chkHtml}${depHtml}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span></span>` +
-          `</li>`;
+          `</div>${chkBody}</li>`;
       };
       const groups = [];
       if (pendingList.length) {
@@ -603,7 +684,12 @@
       : '';
 
     const depsHtml = (n.depends_on || []).length
-      ? `<div class="detail-section"><div class="kv-lbl">前置依赖</div><div class="tag-list">${n.depends_on.map(d => `<button type="button" class="dep-chip" data-jump-node="${esc(d)}">${esc(d)}</button>`).join('')}</div></div>`
+      ? `<div class="detail-section"><div class="kv-lbl">前置依赖</div><div class="tag-list">${n.depends_on.map(d => {
+          const dn = nodes[d];
+          const met = isTerminal(dn);
+          const stTxt = dn ? (ST_ZH[dn.status] || dn.status) : '未知';
+          return `<button type="button" class="dep-chip${met ? ' dep-met' : ''}" data-jump-node="${esc(d)}" title="${esc(dn ? dn.title : d)}">${met ? '✓ ' : '⏳ '}${esc(d)} · ${esc(stTxt)}</button>`;
+        }).join('')}</div></div>`
       : '';
 
     const cp = n.checkpoint
@@ -628,8 +714,20 @@
       : '';
 
     const cl = (n.checklist || []).length
-      ? `<div class="detail-section"><div class="kv-lbl">结构化检查项 (Checklist Gate)</div><div class="res-grid">` +
-        n.checklist.map(c => `<div class="res-row"><div><code class="ref-code">${esc(c.key)}</code> <strong>${esc(c.label)}</strong> <span class="pill st-${CHECK_DONE_STATUSES.has(c.status) ? 'done' : (c.status === 'fail' ? 'blocked' : 'pending')}">${esc(c.status)}</span>${c.note ? `<span class="stack-meta"> · ${esc(c.note)}</span>` : ''}</div></div>`).join('') + `</div></div>`
+      ? `<div class="detail-section"><div class="kv-lbl"><span>验收门禁清单 (Checklist Gate)</span><span class="mono">${n.checklist.filter(c => CHECK_DONE_STATUSES.has(c.status)).length}/${n.checklist.length}</span></div><div class="res-grid">` +
+        n.checklist.map(c => {
+          const isDone = CHECK_DONE_STATUSES.has(c.status);
+          const stCls = isDone ? 'done' : (c.status === 'fail' ? 'blocked' : 'pending');
+          const stZh = CHK_ST_ZH[c.status] || c.status;
+          return `<div class="res-row"><div><span class="chk-glyph">${checkGlyph(c.status)}</span> <strong>${esc(c.label)}</strong> <span class="pill st-${stCls}">${esc(stZh)}</span> <code class="ref-code">${esc(c.key)}</code>${c.note ? `<div class="stack-meta">${esc(c.note)}</div>` : ''}</div></div>`;
+        }).join('') + `</div></div>`
+      : '';
+
+    const ownKids = childrenOf(nodes, n.id);
+    const pathScopeId = ownKids.length >= 2 ? n.id : (n.parent_id && childrenOf(nodes, n.parent_id).length >= 2 ? n.parent_id : null);
+    const pathScopeNode = pathScopeId ? nodes[pathScopeId] : null;
+    const pathStepsDetailHtml = pathScopeId
+      ? `<div class="detail-section"><div class="kv-lbl"><span>${pathScopeId === n.id ? '本路径全部步骤' : `同路径全部步骤（${esc(pathScopeId)} ${esc(pathScopeNode ? pathScopeNode.title : '')}）`}</span><span class="mono">${childrenOf(nodes, pathScopeId).length} 步</span></div>${renderPathStepsHtml(nodes, pathScopeId, n.id)}</div>`
       : '';
 
     const ac = (n.acceptance_criteria || []).length
@@ -652,7 +750,7 @@
       `<h2 class="detail-title-h2">${esc(n.title)}</h2>` +
       detailActionsHtml +
       `</div>` +
-      tagsHtml + summaryHtml + blockedHtml + depsHtml + cp + handlesHtml + cl + ac + ev;
+      tagsHtml + summaryHtml + blockedHtml + depsHtml + cp + handlesHtml + cl + pathStepsDetailHtml + ac + ev;
   }
   function renderInbox(tree) {
     const notes = (tree.human_inbox || []).slice().reverse();
@@ -880,6 +978,22 @@
       const ta = document.getElementById('inbox-text');
       if (ta) ta.focus();
       return;
+    }
+
+    const chkTog = e.target.closest('[data-toggle-chk]');
+    if (chkTog) {
+      e.stopPropagation();
+      const id = chkTog.getAttribute('data-toggle-chk');
+      toggledChecklists.has(id) ? toggledChecklists.delete(id) : toggledChecklists.add(id);
+      render(); return;
+    }
+
+    const pathTog = e.target.closest('[data-toggle-path]');
+    if (pathTog) {
+      e.stopPropagation();
+      const id = pathTog.getAttribute('data-toggle-path');
+      expandedPathSteps.has(id) ? expandedPathSteps.delete(id) : expandedPathSteps.add(id);
+      render(); return;
     }
 
     const tog = e.target.closest('[data-toggle]');
