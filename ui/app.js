@@ -36,7 +36,7 @@
     if (isNaN(d.getTime())) return '';
     const pad = n => String(n).padStart(2, '0');
     const bj = new Date(d.getTime() + 8 * 3600 * 1000);
-    return `${pad(bj.getUTCMonth() + 1)}/${pad(bj.getUTCDate())} ${pad(bj.getUTCHours())}:${pad(bj.getUTCMinutes())}`;
+    return `${pad(bj.getUTCMonth() + 1)}-${pad(bj.getUTCDate())} ${pad(bj.getUTCHours())}:${pad(bj.getUTCMinutes())}`;
   }
 
   function nodeOwnLatestIso(n) {
@@ -356,11 +356,11 @@
         : `<span class="twisty leaf" aria-hidden="true">${SVG_LEAF}</span>`;
       const focusDot = n.id === tree.active_node_id ? '<span class="focus-dot" title="当前焦点"></span>' : '';
       const prog = allKids.length
-        ? `<span class="prog-mini" title="子任务完成进度"><span class="prog-track"><span class="prog-fill" style="width:${rp.pct}%"></span></span>${rp.done}/${rp.total}</span>`
+        ? `<span class="prog-mini" title="已完成 ${rp.done} / 总计 ${rp.total} 个子任务（随探索动态新增）"><span class="prog-track"><span class="prog-fill" style="width:${rp.pct}%"></span></span>子任务 ${rp.done}/${rp.total}</span>`
         : '';
       const latestIso = latestProgressIso(nodes, n.id);
       const updTag = latestIso
-        ? `<span class="node-updated mono" title="最新进度更新：${esc(fmtLocalTime(latestIso))} UTC+8">${esc(fmtShortTime(latestIso))}</span>`
+        ? `<span class="node-updated mono" title="最新进度更新：${esc(fmtLocalTime(latestIso))} UTC+8">更新 ${esc(fmtShortTime(latestIso))}</span>`
         : '';
       const ctxTag = !directMatch ? '<span class="ctx-tag">路径</span>' : '';
 
