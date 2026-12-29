@@ -54,6 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pid", type=int, default=None, help="Local OS PID for kernel-level liveness probing")
     p.add_argument("--lease-minutes", type=int, default=None, help="Lease TTL in minutes before handle is flagged stale")
     p.add_argument("--heartbeat-file", default=None, help="Heartbeat file path (JSON status or mtime) for liveness probing")
+    p.add_argument("--meta", action="append", default=[], help="Generic metadata key=value (repeatable, e.g. model=...)")
 
     p = sub.add_parser("run", help="Run a command under automatic OS-PID handle tracking (done/failed in finally)")
     p.add_argument("node_id")
@@ -98,11 +99,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true")
     p.add_argument("--pop", action="store_true", dest="auto_pop", help="Also restore previous suspended focus frame")
 
-    p = sub.add_parser("status", help="Update node status / blocked reason / priority")
+    p = sub.add_parser("status", help="Update node status / blocked reason / priority / metadata")
     p.add_argument("node_id")
     p.add_argument("--status", default=None)
     p.add_argument("--priority", default=None)
     p.add_argument("--blocked-reason", default=None)
+    p.add_argument("--meta", action="append", default=[], help="Generic metadata key=value (repeatable, e.g. model=...)")
 
     p = sub.add_parser("handle", help="Attach/update an external async handle (experiment/PR/cron)")
     p.add_argument("node_id")
@@ -114,6 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pid", type=int, default=None, help="Local OS PID for kernel-level liveness probing")
     p.add_argument("--lease-minutes", type=int, default=None, help="Lease TTL in minutes before handle is flagged stale")
     p.add_argument("--heartbeat-file", default=None, help="Heartbeat file path (JSON status or mtime) for liveness probing")
+    p.add_argument("--meta", action="append", default=[], help="Generic metadata key=value (repeatable, e.g. model=...)")
 
     p = sub.add_parser("ext", help="Set/delete a namespaced extension payload rendered in the Live UI")
     p.add_argument("key", help="Extension namespace key")
@@ -214,9 +217,11 @@ def main(argv: list[str] | None = None) -> int:
         suffix = f" [claimed: {args.claim_handle_id}]" if args.claim_handle_id else ""
         print(f"Added {n.id}: {n.title}{suffix}")
     elif args.cmd == "claim":
+        meta = dict(x.split("=", 1) for x in args.meta if "=" in x)
         n = eng.claim_node(
             args.node_id, args.handle_id, args.kind, args.label, args.ref,
             pid=args.pid, lease_minutes=args.lease_minutes, heartbeat_file=args.heartbeat_file,
+            metadata=meta or None,
         )
         print(f"Claimed {n.id} -> in_progress with handle {args.handle_id}")
     elif args.cmd == "run":
@@ -264,7 +269,11 @@ def main(argv: list[str] | None = None) -> int:
         eng.complete_node(args.node_id, evidence=args.evidence, ref=args.ref, force=args.force, auto_pop=args.auto_pop)
         print(f"Completed {args.node_id}")
     elif args.cmd == "status":
-        eng.update_node(args.node_id, status=args.status, priority=args.priority, blocked_reason=args.blocked_reason)
+        meta = dict(x.split("=", 1) for x in args.meta if "=" in x)
+        eng.update_node(
+            args.node_id, status=args.status, priority=args.priority,
+            blocked_reason=args.blocked_reason, metadata=meta or None,
+        )
         print(f"Updated {args.node_id}")
     elif args.cmd == "handle":
         eng.upsert_handle(

@@ -169,6 +169,23 @@
     return toggledChecklists.has(n.id) ? !defOpen : defOpen;
   }
 
+  function renderModelChip(n) {
+    const raw = n && n.metadata && (n.metadata.model || n.metadata.worker_model);
+    if (!raw) return '';
+    const s = String(raw).trim();
+    if (!s) return '';
+    const low = s.toLowerCase();
+    let cls = 'model-med';
+    if (low.includes('claude')) cls = 'model-claude';
+    else if (low.includes('low') || low.includes('0-token') || low.includes('lite')) cls = 'model-low';
+    else if (low.includes('high') || low.includes('xhigh')) cls = 'model-high';
+    const shortLbl = s
+      .replace(/^Gemini\s+/i, '')
+      .replace(/^Claude\s+/i, 'Claude ')
+      .replace(/\s*\((High|Medium|Low|XHigh)\)/i, (_, lvl) => ' ' + lvl[0].toUpperCase() + lvl.slice(1).toLowerCase());
+    return `<span class="model-chip ${cls}" title="分配模型：${esc(s)}">${esc(shortLbl)}</span>`;
+  }
+
   function renderDepBadge(nodes, n) {
     const deps = (n && n.depends_on) || [];
     if (!deps.length || isTerminal(n)) return '';
@@ -488,6 +505,7 @@
         chkTag = `<button type="button" class="chk-mini${passed === chkItems.length ? ' all-pass' : ''}${chkOpen ? ' is-open' : ''}" data-toggle-chk="${esc(n.id)}" aria-expanded="${chkOpen ? 'true' : 'false'}" title="点击展开/收起门禁明细（${passed}/${chkItems.length}）&#10;${esc(tipLines)}">门禁 ${passed}/${chkItems.length} <span class="chk-caret">${chkOpen ? '▴' : '▾'}</span></button>`;
       }
       const depTag = renderDepBadge(nodes, n);
+      const modelTag = renderModelChip(n);
       let pathPill = '';
       if (allKids.length >= 2 && statusFilter !== 'all') {
         const pDone = allKids.filter(c => statusBucket(c.status) === 'done').length;
@@ -523,7 +541,7 @@
         `<div class="node-main">` +
         `<span class="node-lead">${twisty}<span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="node-id">${esc(n.id)}</span>${focusDot}</span>` +
         `<span class="node-title">${esc(n.title)}</span>` +
-        `<span class="node-meta">${ctxTag}${prog}${pathPill}${chkTag}${depTag}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span><span class="owner-tag">${esc(n.owner)}</span>${updTag}</span>` +
+        `<span class="node-meta">${ctxTag}${prog}${pathPill}${chkTag}${depTag}${modelTag}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span><span class="owner-tag">${esc(n.owner)}</span>${updTag}</span>` +
         `</div>${handlesRow}${chkInlineRow}${pathPanelHtml}</div>` +
         (!isCol ? buildBranch(n.id, isTerminal(n)) : '') + '</li>';
     }
@@ -588,10 +606,11 @@
           chkHtml = `<button type="button" class="chk-mini${passed === chkItems.length ? ' all-pass' : ''}" data-toggle-chk="${esc(n.id)}" aria-expanded="${open ? 'true' : 'false'}" title="点击展开/收起门禁明细">门禁 ${passed}/${chkItems.length} <span class="chk-caret">${open ? '▴' : '▾'}</span></button>`;
         }
         const depHtml = renderDepBadge(nodes, n);
+        const modelHtml = renderModelChip(n);
         const chkBody = renderChkInline(n);
         return `<li class="upnext-row-wrap"><div class="upnext-row${n.id === selectedId ? ' selected' : ''}" data-select="${esc(n.id)}">` +
           `<span class="upnext-left"><span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="node-id">${esc(n.id)}</span><span class="upnext-name">${esc(n.title)}</span></span>` +
-          `<span class="upnext-right">${parentHtml}${chkHtml}${depHtml}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span></span>` +
+          `<span class="upnext-right">${parentHtml}${chkHtml}${depHtml}${modelHtml}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span></span>` +
           `</div>${chkBody}</li>`;
       };
       const groups = [];
@@ -746,7 +765,7 @@
       : '';
     el.innerHTML =
       `<div class="detail-header">` +
-      `<div class="detail-top-meta"><span class="detail-id-pill">${esc(n.id)}</span><span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span>${focusTag}<span class="owner-tag">${esc(n.owner)}</span>${detailUpdHtml}</div>` +
+      `<div class="detail-top-meta"><span class="detail-id-pill">${esc(n.id)}</span><span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span>${focusTag}${renderModelChip(n)}<span class="owner-tag">${esc(n.owner)}</span>${detailUpdHtml}</div>` +
       `<h2 class="detail-title-h2">${esc(n.title)}</h2>` +
       detailActionsHtml +
       `</div>` +

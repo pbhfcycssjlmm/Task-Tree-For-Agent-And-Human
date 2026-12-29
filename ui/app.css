@@ -308,6 +308,15 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .dep-mini.dep-met {
   color: var(--ok); background: var(--ok-soft); border-color: rgba(22, 163, 74, 0.24);
 }
+.model-chip {
+  display: inline-flex; align-items: center; font-size: 10.5px; font-family: var(--mono);
+  font-weight: 600; padding: 0 6px; border-radius: 5px; line-height: 1.5; white-space: nowrap;
+  border: 1px solid var(--border-strong); background: var(--surface-subtle); color: var(--ink-secondary);
+}
+.model-chip.model-claude { color: #7c3aed; background: #f5f3ff; border-color: #ddd6fe; }
+.model-chip.model-high { color: #1d4ed8; background: #eff6ff; border-color: #bfdbfe; }
+.model-chip.model-med { color: #0f766e; background: #f0fdfa; border-color: #99f6e4; }
+.model-chip.model-low { color: #475569; background: #f1f5f9; border-color: #cbd5e1; }
 .path-pill {
   display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
   font-size: 10.5px; font-family: var(--mono); font-weight: 600; font-variant-numeric: tabular-nums;

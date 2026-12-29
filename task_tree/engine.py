@@ -411,6 +411,7 @@ class TaskTreeEngine:
         blocked_reason: str | None = None,
         parent_id: str | None = None,
         add_tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> TaskNode:
         with self.store.lock():
             doc = self.store.load()
@@ -444,6 +445,11 @@ class TaskTreeEngine:
                     ts = t.strip()
                     if ts and ts not in node.tags:
                         node.tags.append(ts)
+            if metadata:
+                for mk, mv in metadata.items():
+                    mks = str(mk).strip()
+                    if mks:
+                        node.metadata[mks] = mv
             node.updated_at = utc_now()
             self.store.save(doc, event={"type": "update", "node_id": node_id, "status": node.status, "priority": node.priority})
             return node
@@ -608,6 +614,7 @@ class TaskTreeEngine:
         pid: int | None = None,
         lease_minutes: int | None = None,
         heartbeat_file: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> TaskNode:
         """Atomically mark a node in_progress and attach/refresh a running async handle."""
         hid = handle_id.strip()
@@ -634,6 +641,11 @@ class TaskTreeEngine:
             )
             if not is_suspended_frame:
                 node.status = "in_progress"
+            if metadata:
+                for mk, mv in metadata.items():
+                    mks = str(mk).strip()
+                    if mks:
+                        node.metadata[mks] = mv
             node.blocked_reason = ""
             node.updated_at = now
             for h in node.async_handles:
