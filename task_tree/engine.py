@@ -627,7 +627,13 @@ class TaskTreeEngine:
             if node.status in TERMINAL_STATUSES:
                 raise ValueError(f"Cannot claim terminal node {node_id} ({node.status})")
             now = utc_now()
-            node.status = "in_progress"
+            is_suspended_frame = (
+                node.status == "preempted"
+                and node_id != doc.active_node_id
+                and any(f.node_id == node_id for f in doc.focus_stack)
+            )
+            if not is_suspended_frame:
+                node.status = "in_progress"
             node.blocked_reason = ""
             node.updated_at = now
             for h in node.async_handles:
@@ -704,6 +710,19 @@ class TaskTreeEngine:
             self.store.save(doc, event={"type": "handle_add", "node_id": node_id, "handle_id": handle_id, "status": status})
             return h
 
+    @staticmethod
+    def _default_run_label(cmd: list[str]) -> str:
+        """Build a safe single-line handle label without dumping raw inline scripts."""
+        if not cmd:
+            return "managed-command"
+        exe = Path(cmd[0]).name or cmd[0]
+        inline_shells = {"bash", "sh", "zsh", "dash", "ksh", "python", "python3"}
+        if exe in inline_shells and len(cmd) >= 2 and cmd[1] in ("-c", "-lc"):
+            return f"{exe} {cmd[1]} <inline script>"
+        joined = " ".join(part.replace("\n", " ").replace("\r", " ") for part in cmd)
+        collapsed = " ".join(joined.split())
+        return collapsed[:80] or exe
+
     def run_managed_command(
         self,
         node_id: str,
@@ -724,7 +743,7 @@ class TaskTreeEngine:
         if not hid:
             raise ValueError("handle_id must be non-empty")
         hkind = kind.strip() or "experiment"
-        hlabel = label.strip() or " ".join(cmd)[:80]
+        hlabel = " ".join(label.strip().split())[:120] if label.strip() else self._default_run_label(cmd)
         href = ref.strip()
         lease_val = self._opt_positive_int("lease_minutes", lease_minutes)
         hb_val = heartbeat_file.strip() if heartbeat_file and heartbeat_file.strip() else None
@@ -889,6 +908,16 @@ class TaskTreeEngine:
         for n in sorted(doc.nodes.values(), key=lambda x: x.id):
             if n.parent_id and n.parent_id not in doc.nodes:
                 add_issue("error", "DANGLING_PARENT", n.id, f"Node {n.id} references missing parent {n.parent_id}.")
+            elif n.parent_id and n.status not in TERMINAL_STATUSES:
+                pnode = doc.nodes.get(n.parent_id)
+                if pnode is not None and pnode.status in TERMINAL_STATUSES:
+                    add_issue(
+                        "warning",
+                        "DONE_PARENT_WITH_ACTIVE_CHILD",
+                        n.id,
+                        f"Active node {n.id} ({n.status}) is parented under terminal node {pnode.id} ({pnode.status}); reparent under an active branch.",
+                        parent_id=pnode.id,
+                    )
             for dep in n.depends_on:
                 if dep not in doc.nodes:
                     add_issue("error", "DANGLING_DEPENDENCY", n.id, f"Node {n.id} depends on missing node {dep}.")
@@ -1005,11 +1034,28 @@ class TaskTreeEngine:
         warn_cnt = sum(1 for x in issues if x["severity"] != "error")
         return {"ok": err_cnt == 0, "error_count": err_cnt, "warning_count": warn_cnt, "issues": issues}
 
-    def repair_health(self, *, drop_empty_acked_notes: bool = True, reap_dead_pids: bool = True) -> dict[str, Any]:
-        """Auto-repair safe invariants (prune terminal stack frames, blank acked notes & dead-PID handles)."""
+    def repair_health(
+        self,
+        *,
+        drop_empty_acked_notes: bool = True,
+        reap_dead_pids: bool = True,
+        fix_suspended_stack_status: bool = True,
+    ) -> dict[str, Any]:
+        """Auto-repair safe invariants (prune terminal stack frames, restore suspended frames, blank notes & dead-PID handles)."""
         with self.store.lock():
             doc = self.store.load()
             pruned_frames = self._prune_focus_stack(doc)
+            fixed_suspended_frames: list[str] = []
+            if fix_suspended_stack_status:
+                now_fix = utc_now()
+                for f in doc.focus_stack:
+                    if f.node_id == doc.active_node_id:
+                        continue
+                    fn = doc.nodes.get(f.node_id)
+                    if fn is not None and fn.status == "in_progress":
+                        fn.status = "preempted"
+                        fn.updated_at = now_fix
+                        fixed_suspended_frames.append(fn.id)
             dropped_notes: list[str] = []
             if drop_empty_acked_notes:
                 kept_notes: list[HumanNote] = []
@@ -1035,17 +1081,23 @@ class TaskTreeEngine:
                             reaped_handles.append({"node_id": n.id, "handle_id": h.handle_id, "pid": h.pid})
                     if node_touched:
                         n.updated_at = now
-            if pruned_frames or dropped_notes or reaped_handles:
+            if pruned_frames or fixed_suspended_frames or dropped_notes or reaped_handles:
                 self.store.save(
                     doc,
                     event={
                         "type": "doctor_repair",
                         "pruned_frames": pruned_frames,
+                        "fixed_suspended_frames": fixed_suspended_frames,
                         "dropped_notes": dropped_notes,
                         "reaped_handles": reaped_handles,
                     },
                 )
-            return {"pruned_frames": pruned_frames, "dropped_notes": dropped_notes, "reaped_handles": reaped_handles}
+            return {
+                "pruned_frames": pruned_frames,
+                "fixed_suspended_frames": fixed_suspended_frames,
+                "dropped_notes": dropped_notes,
+                "reaped_handles": reaped_handles,
+            }
 
     # --- Generic 0-Token Event Watcher (`tt watch`) ------------------------
 

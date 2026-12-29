@@ -540,6 +540,47 @@ class TestHygieneAndLocking(unittest.TestCase):
             srv.server_close()
             t.join(timeout=2)
 
+    def test_claim_and_run_preserve_preempted_stack_and_sanitize_inline_label(self) -> None:
+        base = self.eng.add_node("Suspended PR Radar", priority="P0")
+        self.eng.push_focus(base.id, reason="watch PR")
+        top = self.eng.add_node("Interrupt Audit", priority="P0")
+        self.eng.push_focus(top.id, reason="audit")
+        self.assertEqual(self.store.load().nodes[base.id].status, "preempted")
+
+        # Background watcher re-claiming preempted frame must NOT clobber its preempted status
+        self.eng.claim_node(base.id, "radar-1", "pr", "PR radar", pid=os.getpid())
+        self.assertEqual(self.store.load().nodes[base.id].status, "preempted")
+        rep = self.eng.audit_health()
+        self.assertNotIn("STACK_SUSPENDED_STILL_IN_PROGRESS", {it["code"] for it in rep["issues"]})
+
+        # Legacy corrupted suspended frame marked in_progress is auto-repaired by repair_health()
+        doc = self.store.load()
+        doc.nodes[base.id].status = "in_progress"
+        self.store.save(doc)
+        self.assertIn("STACK_SUSPENDED_STILL_IN_PROGRESS", {it["code"] for it in self.eng.audit_health()["issues"]})
+        fixed = self.eng.repair_health()
+        self.assertIn(base.id, fixed["fixed_suspended_frames"])
+        self.assertEqual(self.store.load().nodes[base.id].status, "preempted")
+
+        # Inline bash/python -c scripts never leak raw multiline script body into handle label
+        rc = self.eng.run_managed_command(
+            top.id, "inline-1", ["bash", "-c", "SECRET_TOKEN=abc\ntrue"], kind="experiment"
+        )
+        self.assertEqual(rc, 0)
+        h = [x for x in self.store.load().nodes[top.id].async_handles if x.handle_id == "inline-1"][0]
+        self.assertEqual(h.label, "bash -c <inline script>")
+        self.assertNotIn("SECRET_TOKEN", h.label)
+
+    def test_doctor_warns_done_parent_with_active_child(self) -> None:
+        parent = self.eng.add_node("Done Parent", priority="P0")
+        self.eng.complete_node(parent.id, evidence="finished")
+        child = self.eng.add_node("Misparented Active Child", parent_id=parent.id, status="in_progress")
+        rep = self.eng.audit_health()
+        bad = [it for it in rep["issues"] if it["code"] == "DONE_PARENT_WITH_ACTIVE_CHILD"]
+        self.assertEqual(len(bad), 1)
+        self.assertEqual(bad[0]["node_id"], child.id)
+        self.assertEqual(bad[0]["parent_id"], parent.id)
+
 
 if __name__ == "__main__":
     unittest.main()
