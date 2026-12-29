@@ -22,6 +22,7 @@ from .models import (
     EvidenceItem,
     FocusFrame,
     HumanNote,
+    RESOLVED_CHECK_STATUSES,
     TERMINAL_STATUSES,
     TaskNode,
     VALID_CHECK_STATUSES,
@@ -563,10 +564,15 @@ class TaskTreeEngine:
             doc = self.store.load()
             node = self._require(doc, node_id)
             if node.checklist and not force:
-                unresolved = [c.key for c in node.checklist if c.status == "pending" or not c.note.strip()]
+                unresolved = [
+                    c.key
+                    for c in node.checklist
+                    if c.status not in RESOLVED_CHECK_STATUSES or not c.note.strip()
+                ]
                 if unresolved:
                     raise ValueError(
-                        f"Node {node_id} has {len(unresolved)} incomplete checklist item(s) without status/note: {unresolved}"
+                        f"Node {node_id} has {len(unresolved)} unresolved checklist item(s) "
+                        f"(require pass/fixed/deferred with note): {unresolved}"
                     )
             if node.acceptance_criteria and not evidence.strip() and not node.evidence and not force:
                 raise ValueError(

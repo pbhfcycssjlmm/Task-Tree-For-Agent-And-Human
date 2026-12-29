@@ -509,6 +509,37 @@ class TestHygieneAndLocking(unittest.TestCase):
         self.assertEqual(TaskTreeEngine.alert_fingerprint(a1), TaskTreeEngine.alert_fingerprint(a2))
         self.assertNotEqual(TaskTreeEngine.alert_fingerprint(a1), TaskTreeEngine.alert_fingerprint(a3))
 
+    def test_server_maybe_sync_throttles_when_mtime_unchanged(self) -> None:
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        from task_tree.server import make_handler
+
+        hits = self.root / "sync_hits.txt"
+        cmd = f"python3 -c \"open({str(hits)!r}, 'a').write('1\\n')\""
+        handler_cls = make_handler(self.store, sync_cmd=cmd, sync_interval_sec=0.12)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{port}/api/tree"
+            # First call triggers sync immediately
+            with urllib.request.urlopen(url, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+            # Immediate second call with unchanged mtime is throttled
+            with urllib.request.urlopen(url, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+            self.assertEqual(len(hits.read_text(encoding="utf-8").splitlines()), 1)
+            # After throttle interval elapses, sync fires even though tree.json mtime did NOT change
+            time.sleep(0.15)
+            with urllib.request.urlopen(url, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+            self.assertEqual(len(hits.read_text(encoding="utf-8").splitlines()), 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

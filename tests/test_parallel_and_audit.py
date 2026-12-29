@@ -59,7 +59,12 @@ class TestGenericExtensionsAndGates(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.eng.complete_node(n.id, evidence="d3 still has empty note")
 
-        self.eng.update_check_item(n.id, "d3", status="pass", note="0 lint warnings")
+        # Failed checklist item MUST be blocked even when note is non-empty!
+        self.eng.update_check_item(n.id, "d3", status="fail", note="Found blocking regression")
+        with self.assertRaises(ValueError):
+            self.eng.complete_node(n.id, evidence="tried to close with failed check")
+
+        self.eng.update_check_item(n.id, "d3", status="deferred", note="Tracked in follow-up node")
         done = self.eng.complete_node(n.id, evidence="All 3 checklist items verified")
         self.assertEqual(done.status, "done")
 

@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -69,8 +70,14 @@ def export_static_html(store: TreeStore, output_path: Path | str) -> Path:
     return out
 
 
-def make_handler(store: TreeStore, *, sync_cmd: str = "") -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    store: TreeStore,
+    *,
+    sync_cmd: str = "",
+    sync_interval_sec: float = 15.0,
+) -> type[BaseHTTPRequestHandler]:
     last_sync_mtime: list[float] = [-1.0]
+    last_sync_at: list[float] = [0.0]
     sync_lock = threading.Lock()
 
     def _maybe_sync() -> None:
@@ -80,12 +87,14 @@ def make_handler(store: TreeStore, *, sync_cmd: str = "") -> type[BaseHTTPReques
         with sync_lock:
             try:
                 mt = store.tree_path.stat().st_mtime
-                if mt == last_sync_mtime[0]:
+                now = time.monotonic()
+                if mt == last_sync_mtime[0] and (now - last_sync_at[0]) < sync_interval_sec:
                     return
                 env = dict(os.environ)
                 env["TASKTREE_IN_POST_SAVE"] = "1"
                 subprocess.run(cmd, shell=True, env=env, capture_output=True, text=True, timeout=3)
                 last_sync_mtime[0] = store.tree_path.stat().st_mtime
+                last_sync_at[0] = time.monotonic()
             except Exception:
                 pass
 

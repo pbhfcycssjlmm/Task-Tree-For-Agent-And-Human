@@ -8,6 +8,7 @@
   const ACTIVE_STATUSES = new Set(['in_progress', 'preempted', 'blocked']);
   const QUEUED_STATUSES = new Set(['pending', 'paused']);
   const DONE_STATUSES = new Set(['done', 'cancelled']);
+  const CHECK_DONE_STATUSES = new Set(['pass', 'fixed', 'deferred']);
   const VALID_FILTERS = new Set(['active', 'queued', 'done', 'all']);
   const VALID_TABS = new Set(['detail', 'inbox', 'telemetry']);
   const FILTER_STORAGE_KEY = 'tasktree.statusFilter.v1';
@@ -22,13 +23,28 @@
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
   const safeDomId = s => String(s || '').replace(/[^a-zA-Z0-9_-]/g, '_');
 
+  function checkGlyph(st) {
+    if (st === 'pass' || st === 'fixed') return '✓';
+    if (st === 'deferred') return '↷';
+    if (st === 'fail') return '✗';
+    return '○';
+  }
+
+  function localTzTag(d) {
+    const offMin = -d.getTimezoneOffset();
+    const sign = offMin >= 0 ? '+' : '-';
+    const abs = Math.abs(offMin);
+    const hh = Math.floor(abs / 60);
+    const mm = abs % 60;
+    return mm ? `UTC${sign}${hh}:${String(mm).padStart(2, '0')}` : `UTC${sign}${hh}`;
+  }
+
   function fmtLocalTime(iso) {
     if (!iso) return '';
     const d = new Date(iso);
     if (isNaN(d.getTime())) return String(iso);
     const pad = n => String(n).padStart(2, '0');
-    const bj = new Date(d.getTime() + 8 * 3600 * 1000);
-    return `${bj.getUTCFullYear()}-${pad(bj.getUTCMonth() + 1)}-${pad(bj.getUTCDate())} ${pad(bj.getUTCHours())}:${pad(bj.getUTCMinutes())}:${pad(bj.getUTCSeconds())}`;
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
   function fmtShortTime(iso) {
@@ -36,8 +52,35 @@
     const d = new Date(iso);
     if (isNaN(d.getTime())) return '';
     const pad = n => String(n).padStart(2, '0');
-    const bj = new Date(d.getTime() + 8 * 3600 * 1000);
-    return `${pad(bj.getUTCMonth() + 1)}-${pad(bj.getUTCDate())} ${pad(bj.getUTCHours())}:${pad(bj.getUTCMinutes())}`;
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function fmtLocalWithTz(iso) {
+    const ts = fmtLocalTime(iso);
+    if (!ts) return '';
+    const d = new Date(iso);
+    return isNaN(d.getTime()) ? ts : `${ts} ${localTzTag(d)}`;
+  }
+
+  let renderChildrenMap = null;
+  let renderLatestIsoMemo = null;
+
+  function buildRenderIndex(nodes) {
+    const cmap = new Map();
+    Object.values(nodes || {}).forEach(n => {
+      const pid = n.parent_id || null;
+      if (!cmap.has(pid)) cmap.set(pid, []);
+      cmap.get(pid).push(n);
+    });
+    cmap.forEach(arr => {
+      arr.sort((a, b) =>
+        (PRIO_ORD[a.priority] ?? 9) - (PRIO_ORD[b.priority] ?? 9) ||
+        (ST_ORD[a.status] ?? 9) - (ST_ORD[b.status] ?? 9) ||
+        a.id.localeCompare(b.id, undefined, { numeric: true })
+      );
+    });
+    renderChildrenMap = cmap;
+    renderLatestIsoMemo = new Map();
   }
 
   function nodeOwnLatestIso(n) {
@@ -56,20 +99,26 @@
   }
 
   function latestProgressIso(nodes, id, seen) {
+    if (!id) return '';
+    if (!seen && renderLatestIsoMemo && renderLatestIsoMemo.has(id)) {
+      return renderLatestIsoMemo.get(id);
+    }
     const visited = seen || new Set();
-    if (!id || visited.has(id)) return '';
+    if (visited.has(id)) return '';
     visited.add(id);
     const n = nodes && nodes[id];
     if (!n) return '';
     let bestIso = nodeOwnLatestIso(n);
     let bestMs = bestIso ? Date.parse(bestIso) : -1;
-    Object.values(nodes).forEach(c => {
-      if ((c.parent_id || null) !== id) return;
+    const kids = renderChildrenMap ? (renderChildrenMap.get(id) || []) : childrenOf(nodes, id);
+    for (let i = 0; i < kids.length; i++) {
+      const c = kids[i];
       const subIso = latestProgressIso(nodes, c.id, visited);
-      if (!subIso) return;
+      if (!subIso) continue;
       const ms = Date.parse(subIso);
       if (!isNaN(ms) && ms > bestMs) { bestMs = ms; bestIso = subIso; }
-    });
+    }
+    if (renderLatestIsoMemo) renderLatestIsoMemo.set(id, bestIso);
     return bestIso;
   }
 
@@ -172,6 +221,7 @@
   }
 
   function childrenOf(nodes, pid) {
+    if (renderChildrenMap) return renderChildrenMap.get(pid || null) || [];
     return Object.values(nodes)
       .filter(n => (n.parent_id || null) === pid)
       .sort((a, b) =>
@@ -249,8 +299,8 @@
     if (mt) mt.textContent = isStatic ? 'STATIC SNAPSHOT' : 'LIVE · 2s';
     mp.className = 'mode-pill' + (isStatic ? ' static' : '');
     const tsEl = document.getElementById('updated-ts');
-    const tsFmt = fmtLocalTime(tree.updated_at || '');
-    tsEl.textContent = tsFmt ? tsFmt + ' UTC+8' : '';
+    const tsFmt = fmtLocalWithTz(tree.updated_at || '');
+    tsEl.textContent = tsFmt;
     tsEl.title = 'UTC: ' + (tree.updated_at || '');
 
     const c = resume.counts || {};
@@ -362,8 +412,8 @@
       const chkItems = n.checklist || [];
       let chkTag = '';
       if (chkItems.length) {
-        const passed = chkItems.filter(c => c.status === 'pass' || c.status === 'skipped').length;
-        const tipLines = chkItems.map(c => `${c.status === 'pass' ? '✓' : '○'} ${c.label || c.key}`).join('\n');
+        const passed = chkItems.filter(c => CHECK_DONE_STATUSES.has(c.status)).length;
+        const tipLines = chkItems.map(c => `${checkGlyph(c.status)} ${c.label || c.key}`).join('\n');
         chkTag = `<span class="chk-mini${passed === chkItems.length ? ' all-pass' : ''}" title="验收门禁（${passed}/${chkItems.length}）&#10;${esc(tipLines)}">门禁 ${passed}/${chkItems.length}</span>`;
       }
       const depTag = (n.depends_on || []).length && n.status !== 'done'
@@ -371,7 +421,7 @@
         : '';
       const latestIso = latestProgressIso(nodes, n.id);
       const updTag = latestIso
-        ? `<span class="node-updated" title="最新进度更新：${esc(fmtLocalTime(latestIso))} UTC+8">${SVG_CLOCK}<span>${esc(fmtShortTime(latestIso))}</span></span>`
+        ? `<span class="node-updated" title="最新进度更新：${esc(fmtLocalWithTz(latestIso))}">${SVG_CLOCK}<span>${esc(fmtShortTime(latestIso))}</span></span>`
         : '';
       const ctxTag = !directMatch ? '<span class="ctx-tag">路径</span>' : '';
 
@@ -437,21 +487,22 @@
     }
     function buildUpNextTray() {
       if (statusFilter !== 'active' || searchQ) return '';
-      const queued = Object.values(nodes)
-        .filter(n => n.status === 'pending' || (n.status === 'paused' && childrenOf(nodes, n.id).length === 0))
-        .sort((a, b) =>
-          (a.status === 'pending' ? 0 : 1) - (b.status === 'pending' ? 0 : 1) ||
-          (PRIO_ORD[a.priority] ?? 9) - (PRIO_ORD[b.priority] ?? 9) ||
-          String(a.id).localeCompare(String(b.id), undefined, { numeric: true })
-        );
-      if (!queued.length) return '';
-      const rows = queued.map(n => {
+      const sortQ = (a, b) =>
+        (PRIO_ORD[a.priority] ?? 9) - (PRIO_ORD[b.priority] ?? 9) ||
+        String(a.id).localeCompare(String(b.id), undefined, { numeric: true });
+      const pendingList = Object.values(nodes).filter(n => n.status === 'pending').sort(sortQ);
+      const pausedList = Object.values(nodes)
+        .filter(n => n.status === 'paused' && childrenOf(nodes, n.id).length === 0)
+        .sort(sortQ);
+      const totalQ = pendingList.length + pausedList.length;
+      if (!totalQ) return '';
+      const renderRow = n => {
         const parent = n.parent_id && nodes[n.parent_id] ? nodes[n.parent_id] : null;
         const parentHtml = parent ? `<span class="upnext-parent" title="所属主干：${esc(parent.id)} ${esc(parent.title)}">归属 ${esc(parent.id)}</span>` : '';
         const chkItems = n.checklist || [];
         let chkHtml = '';
         if (chkItems.length) {
-          const passed = chkItems.filter(c => c.status === 'pass' || c.status === 'skipped').length;
+          const passed = chkItems.filter(c => CHECK_DONE_STATUSES.has(c.status)).length;
           chkHtml = `<span class="chk-mini${passed === chkItems.length ? ' all-pass' : ''}">门禁 ${passed}/${chkItems.length}</span>`;
         }
         const depHtml = (n.depends_on || []).length
@@ -461,12 +512,27 @@
           `<span class="upnext-left"><span class="pill prio-${esc(n.priority)}">${esc(n.priority)}</span><span class="node-id">${esc(n.id)}</span><span class="upnext-name">${esc(n.title)}</span></span>` +
           `<span class="upnext-right">${parentHtml}${chkHtml}${depHtml}<span class="pill st-${esc(n.status)}">${esc(ST_ZH[n.status] || n.status)}</span></span>` +
           `</li>`;
-      }).join('');
+      };
+      const groups = [];
+      if (pendingList.length) {
+        groups.push(
+          `<div class="upnext-group">` +
+          `<div class="upnext-group-lbl">即将开展（pending）<span class="upnext-cnt">${pendingList.length}</span></div>` +
+          `<ul class="upnext-list">${pendingList.map(renderRow).join('')}</ul></div>`
+        );
+      }
+      if (pausedList.length) {
+        groups.push(
+          `<div class="upnext-group">` +
+          `<div class="upnext-group-lbl is-paused">待命暂停（paused）<span class="upnext-cnt">${pausedList.length}</span></div>` +
+          `<ul class="upnext-list">${pausedList.map(renderRow).join('')}</ul></div>`
+        );
+      }
       return `<div class="upnext-tray">` +
         `<div class="upnext-head">` +
-        `<span class="upnext-title">即将开展 / 待命队列 <span class="upnext-cnt">${queued.length}</span></span>` +
+        `<span class="upnext-title">即将开展 / 待命队列 <span class="upnext-cnt">${totalQ}</span></span>` +
         `<button type="button" class="upnext-more" data-set-filter="queued">切换到完整「待办/暂停」 →</button>` +
-        `</div><ul class="upnext-list">${rows}</ul></div>`;
+        `</div>${groups.join('')}</div>`;
     }
 
     const treeHtml = buildBranch(null, false);
@@ -563,7 +629,7 @@
 
     const cl = (n.checklist || []).length
       ? `<div class="detail-section"><div class="kv-lbl">结构化检查项 (Checklist Gate)</div><div class="res-grid">` +
-        n.checklist.map(c => `<div class="res-row"><div><code class="ref-code">${esc(c.key)}</code> <strong>${esc(c.label)}</strong> <span class="pill st-${c.status === 'pass' || c.status === 'fixed' ? 'done' : (c.status === 'fail' ? 'blocked' : 'pending')}">${esc(c.status)}</span>${c.note ? `<span class="stack-meta"> · ${esc(c.note)}</span>` : ''}</div></div>`).join('') + `</div></div>`
+        n.checklist.map(c => `<div class="res-row"><div><code class="ref-code">${esc(c.key)}</code> <strong>${esc(c.label)}</strong> <span class="pill st-${CHECK_DONE_STATUSES.has(c.status) ? 'done' : (c.status === 'fail' ? 'blocked' : 'pending')}">${esc(c.status)}</span>${c.note ? `<span class="stack-meta"> · ${esc(c.note)}</span>` : ''}</div></div>`).join('') + `</div></div>`
       : '';
 
     const ac = (n.acceptance_criteria || []).length
@@ -578,7 +644,7 @@
 
     const latestIso = latestProgressIso(nodes, n.id);
     const detailUpdHtml = latestIso
-      ? `<span class="detail-updated" title="创建：${esc(fmtLocalTime(n.created_at))} UTC+8&#10;最新进度：${esc(fmtLocalTime(latestIso))} UTC+8">${SVG_CLOCK}<span>${esc(fmtShortTime(latestIso))}</span></span>`
+      ? `<span class="detail-updated" title="创建：${esc(fmtLocalWithTz(n.created_at))}&#10;最新进度：${esc(fmtLocalWithTz(latestIso))}">${SVG_CLOCK}<span>${esc(fmtShortTime(latestIso))}</span></span>`
       : '';
     el.innerHTML =
       `<div class="detail-header">` +
@@ -718,6 +784,7 @@
     const tree = payload.tree;
     const resume = payload.resume || {};
     const nodes = tree.nodes || {};
+    buildRenderIndex(nodes);
     if (!selectedId || !nodes[selectedId]) {
       const firstActive = Object.values(nodes).find(n => ACTIVE_STATUSES.has(n.status));
       selectedId = tree.active_node_id || (firstActive && firstActive.id) || Object.keys(nodes)[0] || null;
@@ -746,7 +813,23 @@
   }
 
   function jumpToNode(nodeId, targetTab) {
-    if (!payload || !payload.tree || !payload.tree.nodes || !payload.tree.nodes[nodeId]) return;
+    const nodes = payload && payload.tree && payload.tree.nodes;
+    const target = nodes && nodes[nodeId];
+    if (!target) return;
+    if (statusFilter !== 'all' && statusBucket(target.status) !== statusFilter) {
+      statusFilter = statusBucket(target.status);
+      saveFilter(statusFilter);
+    }
+    if (searchQ && !matchesSearch(target)) {
+      searchQ = '';
+      const inp = document.getElementById('search-input');
+      if (inp) inp.value = '';
+    }
+    let anc = target.parent_id;
+    while (anc && nodes[anc]) {
+      collapsed.delete(anc);
+      anc = nodes[anc].parent_id;
+    }
     selectedId = nodeId;
     if (targetTab) activeTab = targetTab;
     render();
