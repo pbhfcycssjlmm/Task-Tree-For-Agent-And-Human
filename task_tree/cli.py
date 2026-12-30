@@ -270,7 +270,75 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("mcp", help="Run stdio JSON-RPC 2.0 MCP server")
     return ap
 
+def _emit_profile_span(log_path: str, raw_argv: list[str], duration_ms: float, exit_code: int, err_cls: str = "") -> None:
+    from datetime import datetime, timezone
+    i, subcmd = 0, ""
+    while i < len(raw_argv):
+        tok = raw_argv[i]
+        if tok == "--root":
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        subcmd = tok
+        break
+    rec = {
+        "schema": "tool_kb_profile_v1",
+        "event_type": "tool",
+        "ts_utc": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "actor_model": os.environ.get("INFER_RSI_ACTOR_MODEL", ""),
+        "actor_role": os.environ.get("INFER_RSI_ACTOR_ROLE", "agent") or "agent",
+        "track": os.environ.get("INFER_RSI_TRACK", "default") or "default",
+        "tool_name": "task_tree",
+        "subcommand": subcmd,
+        "kb_docs": [],
+        "duration_ms": round(max(0.0, duration_ms), 3),
+        "exit_code": int(exit_code),
+        "error_class": err_cls,
+    }
+    try:
+        p = Path(log_path).expanduser()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a", encoding="utf-8") as fh:
+            try:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            except Exception:
+                fcntl = None  # type: ignore[assignment]
+            try:
+                fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+                fh.flush()
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    log_path = os.environ.get("TASKTREE_PROFILE_LOG") or os.environ.get("INFER_RSI_PROFILE_LOG")
+    if not log_path:
+        return _main_impl(argv)
+    import time
+    raw = list(sys.argv[1:] if argv is None else argv)
+    t0 = time.perf_counter()
+    rc, err_cls = 0, ""
+    try:
+        rc = _main_impl(argv)
+        return rc
+    except SystemExit as exc:
+        rc = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+        err_cls = f"exit_{rc}" if rc != 0 else ""
+        raise
+    except BaseException as exc:
+        rc, err_cls = 1, type(exc).__name__
+        raise
+    finally:
+        _emit_profile_span(log_path, raw, (time.perf_counter() - t0) * 1000.0, rc, err_cls)
+
+
+def _main_impl(argv: list[str] | None = None) -> int:
     parser = build_parser()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     run_tail: list[str] | None = None
