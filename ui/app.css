@@ -20,7 +20,7 @@ html, body {
 }
 .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 /* Desktop viewport-locked shell */
-.app-shell { display: flex; flex-direction: column; height: 100vh; max-height: 100vh; overflow: hidden; }
+.app-shell { display: flex; flex-direction: column; height: calc(100vh - var(--tt-portal-offset, 0px)); max-height: calc(100vh - var(--tt-portal-offset, 0px)); overflow: hidden; }
 /* Scrollbar theming */
 .pane-scroll, .ribbon-track { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
 .pane-scroll::-webkit-scrollbar, .ribbon-track::-webkit-scrollbar { width: 6px; height: 6px; }

@@ -64,7 +64,7 @@
 /* Top-right floating status capsule */
 .tt-ann-pill {
   position: fixed;
-  top: 14px;
+  top: calc(14px + var(--tt-portal-offset, 0px));
   right: 16px;
   z-index: 2147483642;
   display: inline-flex;
@@ -371,7 +371,7 @@
 /* Slide-out right drawer */
 .tt-ann-drawer {
   position: fixed;
-  top: 0;
+  top: var(--tt-portal-offset, 0px);
   right: 0;
   bottom: 0;
   width: min(392px, calc(100vw - 16px));

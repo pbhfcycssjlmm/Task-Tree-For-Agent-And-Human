@@ -185,7 +185,7 @@
         if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
         let p = node.parentElement;
         while (p) {
-          if (p === rootEl || SKIP_TAGS.has(p.tagName)) return NodeFilter.FILTER_REJECT;
+          if (p === rootEl || p.id === "tt-portal-root" || SKIP_TAGS.has(p.tagName)) return NodeFilter.FILTER_REJECT;
           if (p.classList && p.classList.contains("tt-ann-mark")) return NodeFilter.FILTER_REJECT;
           p = p.parentElement;
         }
@@ -725,7 +725,11 @@
       return;
     }
     const range = sel.getRangeAt(0);
+    const portalEl = document.getElementById("tt-portal-root");
     if (rootEl && (rootEl.contains(range.startContainer) || rootEl.contains(range.endContainer))) {
+      return;
+    }
+    if (portalEl && (portalEl.contains(range.startContainer) || portalEl.contains(range.endContainer))) {
       return;
     }
     const text = sel.toString().trim();
