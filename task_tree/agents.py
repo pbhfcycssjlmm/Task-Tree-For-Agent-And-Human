@@ -290,10 +290,27 @@ class AgentStore(_LockedJsonFile):
         norm_nodes = _dedupe_str_list(owned_nodes)
         norm_docs = _dedupe_str_list(owned_doc_prefixes, normalizer=normalize_doc_prefix)
         norm_caps = _dedupe_str_list(capabilities)
+        conv_clean = str(conversation_id or "").strip()
         now = utc_now()
         with self.lock():
             doc = self._load_unlocked()
             existing = next((a for a in doc["agents"] if a.agent_id == aid), None)
+            merged_run_state = str(run_state or "").strip()
+            merged_project_id = str(project_id or "").strip()
+            merged_parent_cid = str(parent_conversation_id or "").strip()
+            if managed and conv_clean:
+                kept: list[AgentRecord] = []
+                for a in doc["agents"]:
+                    if not a.managed and a.conversation_id == conv_clean and a.agent_id != aid:
+                        if not merged_run_state and a.run_state:
+                            merged_run_state = a.run_state
+                        if not merged_project_id and a.project_id:
+                            merged_project_id = a.project_id
+                        if not merged_parent_cid and a.parent_conversation_id:
+                            merged_parent_cid = a.parent_conversation_id
+                        continue
+                    kept.append(a)
+                doc["agents"] = kept
             if is_default_coordinator:
                 for other in doc["agents"]:
                     if other.agent_id != aid:
@@ -304,9 +321,9 @@ class AgentStore(_LockedJsonFile):
                     display_name=str(display_name or aid).strip() or aid,
                     kind=kind,
                     runtime=runtime,
-                    conversation_id=str(conversation_id or "").strip(),
-                    parent_conversation_id=str(parent_conversation_id or "").strip(),
-                    project_id=str(project_id or "").strip(),
+                    conversation_id=conv_clean,
+                    parent_conversation_id=merged_parent_cid,
+                    project_id=merged_project_id,
                     role=str(role or "").strip(),
                     model=str(model or "").strip(),
                     owned_nodes=norm_nodes,
@@ -315,7 +332,7 @@ class AgentStore(_LockedJsonFile):
                     capabilities=norm_caps,
                     managed=bool(managed),
                     status=eff_status,
-                    run_state=str(run_state or "").strip(),
+                    run_state=merged_run_state,
                     watcher_pid=_opt_pid(watcher_pid),
                     watcher_heartbeat_at=now if _opt_pid(watcher_pid) else "",
                     created_at=now,
@@ -328,12 +345,12 @@ class AgentStore(_LockedJsonFile):
                     existing.display_name = str(display_name).strip()
                 existing.kind = kind
                 existing.runtime = runtime
-                if str(conversation_id or "").strip():
-                    existing.conversation_id = str(conversation_id).strip()
-                if str(parent_conversation_id or "").strip():
-                    existing.parent_conversation_id = str(parent_conversation_id).strip()
-                if str(project_id or "").strip():
-                    existing.project_id = str(project_id).strip()
+                if conv_clean:
+                    existing.conversation_id = conv_clean
+                if merged_parent_cid:
+                    existing.parent_conversation_id = merged_parent_cid
+                if merged_project_id:
+                    existing.project_id = merged_project_id
                 if str(role or "").strip():
                     existing.role = str(role).strip()
                 if str(model or "").strip():
@@ -347,8 +364,8 @@ class AgentStore(_LockedJsonFile):
                     existing.capabilities = norm_caps
                 existing.managed = bool(managed)
                 existing.status = eff_status
-                if str(run_state or "").strip():
-                    existing.run_state = str(run_state).strip()
+                if merged_run_state:
+                    existing.run_state = merged_run_state
                 if _opt_pid(watcher_pid) is not None:
                     existing.watcher_pid = _opt_pid(watcher_pid)
                     existing.watcher_heartbeat_at = now
@@ -477,7 +494,10 @@ class AgentStore(_LockedJsonFile):
         updated_ids: list[str] = []
         with self.lock():
             doc = self._load_unlocked()
-            by_conv = {a.conversation_id: a for a in doc["agents"] if a.conversation_id}
+            by_conv: dict[str, AgentRecord] = {}
+            for a in doc["agents"]:
+                if a.conversation_id and (a.conversation_id not in by_conv or a.managed):
+                    by_conv[a.conversation_id] = a
             by_id = {a.agent_id: a for a in doc["agents"]}
             for item in discovered_items:
                 conv_id = str(item.get("conversation_id") or "").strip()

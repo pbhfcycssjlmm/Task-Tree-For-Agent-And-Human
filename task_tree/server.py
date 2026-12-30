@@ -386,6 +386,9 @@ def make_handler(
                     node_id=(qs.get("node_id") or [None])[0],
                     kind=(qs.get("kind") or [None])[0],
                 )
+                raw_lim = (qs.get("limit") or [""])[0].strip()
+                if raw_lim.isdigit() and int(raw_lim) > 0:
+                    events = events[-int(raw_lim):]
                 return self._send_json({"ok": True, "events": events})
             if parsed.path == "/api/docs/version":
                 qs = urllib.parse.parse_qs(parsed.query)

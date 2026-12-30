@@ -56,7 +56,11 @@
     focusedAnnId: "",
     submitting: false,
     pollTimer: null,
-    clockTimer: null
+    clockTimer: null,
+    docRoute: null,
+    managedAgents: [],
+    selTargetAgentId: "",
+    pageTargetAgentId: ""
   };
 
   function esc(s) {
@@ -94,6 +98,58 @@
       throw new Error(data.error || ("HTTP " + res.status));
     }
     return data;
+  }
+
+  async function refreshAgentRouting() {
+    try {
+      const q = new URLSearchParams({ page_path: PAGE_PATH });
+      const results = await Promise.all([
+        apiFetch("/api/agents/route?" + q.toString()).catch(function () { return null; }),
+        apiFetch("/api/agents?managed_only=1").catch(function () { return null; })
+      ]);
+      const rt = results[0];
+      const ag = results[1];
+      state.docRoute = rt && (rt.doc_route || rt.route) ? (rt.doc_route || rt.route) : null;
+      state.managedAgents = ag && Array.isArray(ag.agents)
+        ? ag.agents.filter(function (a) { return a && a.managed; })
+        : [];
+      syncOpenRouteBars();
+    } catch (_) {
+      // Degrade gracefully when agent registry is unavailable
+    }
+  }
+
+  function renderTargetRouteBar(selectId, selectedVal) {
+    if (!state.managedAgents.length) return "";
+    const autoId = (state.docRoute && state.docRoute.agent_id) || "";
+    const autoName = (state.docRoute && (state.docRoute.display_name || state.docRoute.agent_id)) || "未匹配默认";
+    const picked = selectedVal
+      ? state.managedAgents.find(function (a) { return a.agent_id === selectedVal; })
+      : null;
+    const effName = picked ? (picked.display_name || picked.agent_id) : autoName;
+    const others = state.managedAgents.filter(function (a) { return a.agent_id !== autoId; });
+    const opts = '<option value="">自动路由（' + esc(autoName) + '）</option>' +
+      others.map(function (a) {
+        const sel = a.agent_id === selectedVal ? " selected" : "";
+        return '<option value="' + esc(a.agent_id) + '"' + sel + '>' + esc(a.display_name || a.agent_id) + '</option>';
+      }).join("");
+    return (
+      '<div class="tt-ann-route-bar" data-tt-route-bar="' + esc(selectId) + '">' +
+      '<span class="tt-ann-route-text">将直达：<strong class="tt-ann-route-name">' + esc(effName) + '</strong></span>' +
+      '<select class="tt-ann-target-select" id="' + esc(selectId) + '" aria-label="改派目标 Agent">' +
+      opts + '</select></div>'
+    );
+  }
+
+  function syncOpenRouteBars() {
+    [["tt-ann-sel-target", "selTargetAgentId", "tt-ann-sel-route-slot"],
+     ["tt-ann-page-target", "pageTargetAgentId", "tt-ann-page-route-slot"]].forEach(function (item) {
+      const slot = document.getElementById(item[2]);
+      if (!slot) return;
+      const curEl = document.getElementById(item[0]);
+      if (curEl) state[item[1]] = curEl.value || "";
+      slot.innerHTML = renderTargetRouteBar(item[0], state[item[1]]);
+    });
   }
 
   function findNearestHeading(node) {
@@ -413,6 +469,7 @@
       pageComposerHtml =
         '<div class="tt-ann-page-composer">' +
         '<div class="tt-ann-anchor-chip">章节：' + esc(anchor) + '</div>' +
+        '<div id="tt-ann-page-route-slot">' + renderTargetRouteBar("tt-ann-page-target", state.pageTargetAgentId) + '</div>' +
         '<textarea class="tt-ann-textarea" id="tt-ann-page-input" placeholder="输入整页或当前章节的修改意见… (Cmd/Ctrl+Enter 提交)"></textarea>' +
         '<div id="tt-ann-page-err" class="tt-ann-error" style="display:none"></div>' +
         '<div class="tt-ann-composer-foot">' +
@@ -486,6 +543,18 @@
         '" data-tt-act="resolve" data-tt-id="' + esc(ann.annotation_id) + '">' + ICONS.check + '<span>已验收 Resolve</span></button>'
       : '<span class="tt-ann-hint">验收于 ' + esc(formatShortTime(ann.resolved_at)) + '</span>';
 
+    const targetLbl = ann.target_agent_name || ann.target_agent_id;
+    const agentPills = [];
+    if (targetLbl) {
+      agentPills.push('<span class="tt-ann-agent-tag tt-ann-agent-tag--target" title="路由目标 Agent">目标 · ' + esc(targetLbl) + '</span>');
+    }
+    if (ann.claimed_by) {
+      agentPills.push('<span class="tt-ann-agent-tag tt-ann-agent-tag--claimed" title="接管执行 Agent">接管 · ' + esc(ann.claimed_by) + '</span>');
+    }
+    const agentsRowHtml = agentPills.length
+      ? '<div class="tt-ann-card-agents">' + agentPills.join("") + '</div>'
+      : '';
+
     return (
       '<article class="tt-ann-card' + focused + '" data-tt-card="' + esc(ann.annotation_id) + '">' +
       '<div class="tt-ann-card-head">' +
@@ -493,6 +562,7 @@
       '<span class="tt-ann-badge tt-ann-badge--' + esc(st) + '">' + esc(STATUS_LABELS[st] || st) + '</span>' +
       '<span class="tt-ann-card-time">' + esc(formatShortTime(ann.created_at)) + '</span>' +
       '</div>' +
+      agentsRowHtml +
       anchorHtml +
       quoteHtml +
       '<p class="tt-ann-card-comment">' + esc(ann.comment) + '</p>' +
@@ -505,7 +575,7 @@
 
   function positionPopover(rect, isForm) {
     const w = isForm ? Math.min(360, window.innerWidth - 24) : 184;
-    const h = isForm ? 248 : 38;
+    const h = isForm ? 286 : 38;
     const left = Math.max(12, Math.min(window.innerWidth - w - 12, rect.left + (rect.width - w) / 2));
     let top = rect.top - h - 10;
     if (top < 12) top = Math.min(window.innerHeight - h - 12, rect.bottom + 10);
@@ -537,12 +607,14 @@
     if (!state.activeSelection) return;
     const s = state.activeSelection;
     state.popoverMode = "form";
+    state.selTargetAgentId = "";
     popoverEl.innerHTML =
       '<div class="tt-ann-composer">' +
       '<div class="tt-ann-composer-head">' +
       '<span class="tt-ann-composer-title">' + ICONS.pen + '<span>新增划词批注</span></span>' +
       '<button type="button" class="tt-ann-icon-btn" data-tt-act="close-popover" aria-label="关闭">' + ICONS.close + '</button>' +
       '</div>' +
+      '<div id="tt-ann-sel-route-slot">' + renderTargetRouteBar("tt-ann-sel-target", state.selTargetAgentId) + '</div>' +
       (s.headingAnchor ? '<div class="tt-ann-anchor-chip">' + esc(s.headingAnchor) + '</div>' : '') +
       '<div class="tt-ann-quote">' + esc(s.selectedText.slice(0, 180)) + (s.selectedText.length > 180 ? "…" : "") + '</div>' +
       '<textarea class="tt-ann-textarea" id="tt-ann-sel-input" placeholder="输入修改建议或批注… (Cmd/Ctrl+Enter 提交)"></textarea>' +
@@ -555,6 +627,7 @@
       '</div></div></div>';
     popoverEl.classList.add("is-open");
     positionPopover(s.rect, true);
+    refreshAgentRouting();
     const input = document.getElementById("tt-ann-sel-input");
     if (input) input.focus();
   }
@@ -609,20 +682,24 @@
     }
     state.submitting = true;
     try {
+      const explicitAgentId = String(payload.target_agent_id || "").trim();
+      const hasManagedRoute = Boolean(explicitAgentId || (state.docRoute && state.docRoute.agent_id));
+      const reqBody = {
+        page_path: PAGE_PATH,
+        selected_text: payload.selected_text || "",
+        context_before: payload.context_before || "",
+        context_after: payload.context_after || "",
+        heading_anchor: payload.heading_anchor || "",
+        comment: comment,
+        author: "human",
+        target_node_id: DEFAULT_NODE,
+        target_conversation_id: hasManagedRoute ? "" : DEFAULT_CONV
+      };
+      if (explicitAgentId) reqBody.target_agent_id = explicitAgentId;
       await apiFetch("/api/annotations", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          page_path: PAGE_PATH,
-          selected_text: payload.selected_text || "",
-          context_before: payload.context_before || "",
-          context_after: payload.context_after || "",
-          heading_anchor: payload.heading_anchor || "",
-          comment: comment,
-          author: "human",
-          target_node_id: DEFAULT_NODE,
-          target_conversation_id: DEFAULT_CONV
-        })
+        body: JSON.stringify(reqBody)
       });
       if (onSuccess) onSuccess();
       await refreshAnnotations();
@@ -753,6 +830,7 @@
   function bindEvents() {
     pillEl.addEventListener("click", function () {
       state.drawerOpen = !state.drawerOpen;
+      if (state.drawerOpen) refreshAgentRouting();
       renderDrawer();
     });
 
@@ -804,6 +882,10 @@
       else if (act === "close-toast") toastEl.classList.remove("is-open");
       else if (act === "toggle-page-composer") {
         state.pageComposerOpen = !state.pageComposerOpen;
+        if (state.pageComposerOpen) {
+          state.pageTargetAgentId = "";
+          refreshAgentRouting();
+        }
         renderDrawer();
         if (state.pageComposerOpen) {
           const inp = document.getElementById("tt-ann-page-input");
@@ -812,29 +894,51 @@
       } else if (act === "cancel-page") { state.pageComposerOpen = false; renderDrawer(); }
       else if (act === "submit-sel" && state.activeSelection) {
         const inp = document.getElementById("tt-ann-sel-input");
+        const selEl = document.getElementById("tt-ann-sel-target");
         submitAnnotation({
           selected_text: state.activeSelection.selectedText,
           context_before: state.activeSelection.contextBefore,
           context_after: state.activeSelection.contextAfter,
           heading_anchor: state.activeSelection.headingAnchor,
-          comment: inp ? inp.value : ""
+          comment: inp ? inp.value : "",
+          target_agent_id: selEl ? selEl.value : ""
         }, "tt-ann-sel-err", function () {
+          state.selTargetAgentId = "";
           hidePopover();
           state.drawerOpen = true;
         });
       } else if (act === "submit-page") {
         const inp = document.getElementById("tt-ann-page-input");
+        const selEl = document.getElementById("tt-ann-page-target");
         submitAnnotation({
           selected_text: "",
           heading_anchor: findVisibleHeading() || PAGE_PATH,
-          comment: inp ? inp.value : ""
-        }, "tt-ann-page-err", function () { state.pageComposerOpen = false; });
+          comment: inp ? inp.value : "",
+          target_agent_id: selEl ? selEl.value : ""
+        }, "tt-ann-page-err", function () {
+          state.pageTargetAgentId = "";
+          state.pageComposerOpen = false;
+        });
       } else if (act === "locate") {
         const id = actBtn.getAttribute("data-tt-id");
         if (id) { state.focusedAnnId = id; renderDrawer(); locateAnnotationMark(id); }
       } else if (act === "resolve") {
         const id = actBtn.getAttribute("data-tt-id");
         if (id) resolveAnnotationById(id);
+      }
+    });
+
+    rootEl.addEventListener("change", function (e) {
+      const sel = e.target && e.target.closest ? e.target.closest(".tt-ann-target-select") : null;
+      if (!sel) return;
+      if (sel.id === "tt-ann-sel-target") state.selTargetAgentId = sel.value || "";
+      else if (sel.id === "tt-ann-page-target") state.pageTargetAgentId = sel.value || "";
+      const bar = sel.closest(".tt-ann-route-bar");
+      const nameEl = bar && bar.querySelector(".tt-ann-route-name");
+      if (nameEl) {
+        const picked = state.managedAgents.find(function (a) { return a.agent_id === sel.value; });
+        const autoName = (state.docRoute && (state.docRoute.display_name || state.docRoute.agent_id)) || "未匹配默认";
+        nameEl.textContent = picked ? (picked.display_name || picked.agent_id) : autoName;
       }
     });
 
@@ -863,6 +967,7 @@
     restoreAfterReload();
     await pollOnce(true);
     await refreshAnnotations();
+    refreshAgentRouting();
     state.pollTimer = window.setInterval(function () { pollOnce(false); }, POLL_MS);
     state.clockTimer = window.setInterval(function () {
       if (document.hidden) return;

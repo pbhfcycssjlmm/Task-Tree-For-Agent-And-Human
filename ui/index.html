@@ -55,6 +55,15 @@
         <div class="ribbon-val" id="ribbon-handles-val">检测后台异步任务…</div>
       </button>
 
+      <button type="button" class="ribbon-tile ribbon-agents" id="ribbon-agents" data-ribbon-action="agents">
+        <div class="ribbon-head">
+          <span class="ribbon-dot" id="ribbon-agents-dot" aria-hidden="true"></span>
+          <span class="ribbon-label">托管 Agent</span>
+          <span class="ribbon-badge ribbon-badge-warn mono" id="ribbon-agents-discovered" hidden></span>
+        </div>
+        <div class="ribbon-val" id="ribbon-agents-val">加载托管 Agent…</div>
+      </button>
+
       <div class="ribbon-exts" id="ribbon-exts"></div>
     </div>
   </section>
@@ -103,6 +112,10 @@
           <span class="tab-label">运行态势</span>
           <span class="tab-badge mono" id="tab-telemetry-cnt">0</span>
         </button>
+        <button type="button" class="seg-tab" role="tab" id="tab-btn-agents" data-tab="agents" aria-selected="false" aria-controls="panel-agents">
+          <span class="tab-label">托管 Agent</span>
+          <span class="tab-badge mono" id="tab-agents-cnt">0</span>
+        </button>
       </div>
 
       <div class="tab-panel active" id="panel-detail" role="tabpanel" aria-labelledby="tab-btn-detail">
@@ -122,6 +135,12 @@
                 <option value="redirect">方向修正</option>
               </select>
               <input type="text" id="inbox-node" placeholder="关联节点ID（默认当前选中）" aria-label="关联节点ID">
+            </div>
+            <div class="inbox-route-bar" id="inbox-route-bar">
+              <span class="inbox-route-preview" id="inbox-route-preview">将直达：自动路由</span>
+              <select id="inbox-target-agent" class="inbox-target-select" aria-label="改派目标 Agent">
+                <option value="">自动路由</option>
+              </select>
             </div>
             <textarea id="inbox-text" rows="2" placeholder="写下你的批注或新指令，无需打断 Agent，下一轮会自动读取执行…"></textarea>
             <div class="composer-foot">
@@ -156,6 +175,42 @@
               <span class="sec-meta mono" id="sec-exts-cnt">0</span>
             </div>
             <div id="ext-panels"></div>
+          </section>
+        </div>
+      </div>
+
+      <div class="tab-panel" id="panel-agents" role="tabpanel" aria-labelledby="tab-btn-agents" hidden>
+        <div class="pane-scroll inspector-scroll agents-detail">
+          <div class="agents-toolbar">
+            <span class="agents-toolbar-status" id="agents-action-msg" role="status" aria-live="polite"></span>
+            <div class="agents-toolbar-actions">
+              <button type="button" class="act-btn" id="btn-discover-agents">扫描工作空间窗口</button>
+              <button type="button" class="act-btn" id="btn-refresh-agents">刷新</button>
+            </div>
+          </div>
+
+          <section class="tel-section" id="sec-managed-agents">
+            <div class="tel-sec-head">
+              <h2>已纳管 Agent</h2>
+              <span class="sec-meta mono" id="sec-managed-cnt">0</span>
+            </div>
+            <div id="managed-agents-list"></div>
+          </section>
+
+          <section class="tel-section" id="sec-discovered-agents">
+            <div class="tel-sec-head">
+              <h2>新发现待纳管窗口</h2>
+              <span class="sec-meta mono" id="sec-discovered-cnt">0</span>
+            </div>
+            <div id="discovered-agents-list"></div>
+          </section>
+
+          <section class="tel-section" id="sec-agent-events">
+            <div class="tel-sec-head">
+              <h2>跨 Agent 协作事件流</h2>
+              <span class="sec-meta mono" id="sec-agent-events-cnt">0</span>
+            </div>
+            <div id="agent-events-list"></div>
           </section>
         </div>
       </div>

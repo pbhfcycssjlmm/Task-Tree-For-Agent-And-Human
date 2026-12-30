@@ -10,7 +10,9 @@
   const DONE_STATUSES = new Set(['done', 'cancelled']);
   const CHECK_DONE_STATUSES = new Set(['pass', 'fixed', 'deferred']);
   const VALID_FILTERS = new Set(['active', 'queued', 'done', 'all']);
-  const VALID_TABS = new Set(['detail', 'inbox', 'telemetry']);
+  const VALID_TABS = new Set(['detail', 'inbox', 'telemetry', 'agents']);
+  const AGENT_KIND_ZH = { coordinator: '主控', standalone: '独立窗口', swarm_worker: 'Swarm', external: '外部' };
+  const EVENT_ST_ZH = { pending: '待接管', claimed: '处理中', done: '已完成', failed: '失败' };
   const FILTER_STORAGE_KEY = 'tasktree.statusFilter.v1';
   const PRIO_ORD = { P0: 0, P1: 1, P2: 2, P3: 3 };
   const ST_ORD = { in_progress: 0, preempted: 1, blocked: 2, pending: 3, paused: 4, done: 5, cancelled: 6 };
@@ -161,6 +163,17 @@
   const toggledChecklists = new Set();
   const expandedPathSteps = new Set();
   const CHK_ST_ZH = { pass: '已通过', fixed: '已修复', deferred: '已延后', fail: '失败', pending: '待完成' };
+  let agentsState = { agents: [], counts: { total: 0, managed: 0, discovered: 0, watcher_alive: 0 } };
+  let agentEvents = [];
+  let lastAgentsSig = '';
+  let openBindAgentId = null;
+  let openDispatchAgentId = null;
+  let openAdoptAgentId = null;
+  let inboxRouteInfo = { node_id: '', route: null };
+
+  const fmtRunState = raw => String(raw || '').replace(/^RUN_STATE_/i, '').trim();
+  const splitCsv = raw => String(raw || '').split(/[,，]/).map(s => s.trim()).filter(Boolean);
+  const hasOpenAgentForm = () => Boolean(openBindAgentId || openDispatchAgentId || openAdoptAgentId);
 
   function isChecklistOpen(n) {
     const items = (n && n.checklist) || [];
@@ -690,7 +703,11 @@
     }
     if (tabIdEl) tabIdEl.textContent = n.id;
     const inboxNode = document.getElementById('inbox-node');
-    if (inboxNode && !inboxNode.matches(':focus')) inboxNode.value = n.id;
+    if (inboxNode && !inboxNode.matches(':focus')) {
+      const prevNode = inboxNode.value;
+      inboxNode.value = n.id;
+      if (prevNode !== n.id) refreshInboxRoutePreview(n.id);
+    }
 
     const pushBtn = (!isStatic && n.id !== activeId && n.status !== 'done' && n.status !== 'cancelled')
       ? `<button type="button" class="detail-push-btn" data-push="${esc(n.id)}">${SVG_PLAY}<span>切为当前焦点</span></button>`
@@ -811,6 +828,7 @@
           `<div class="note-item ${n.acked ? '' : 'unread'}">` +
           `<div class="note-head"><strong>${esc(n.note_id)}</strong><span class="owner-tag">${esc(n.action)}</span>` +
           (n.node_id ? `<button type="button" class="dep-chip" data-jump-node="${esc(n.node_id)}">${esc(n.node_id)}</button>` : '<span class="owner-tag mono">ROOT</span>') +
+          ((n.target_agent_name || n.target_agent_id) ? `<span class="owner-tag" title="路由目标 Agent">→ ${esc(n.target_agent_name || n.target_agent_id)}</span>` : '') +
           `<span class="pill ${n.acked ? 'st-done' : 'st-in_progress'}" style="margin-left:auto">${n.acked ? '已消费' : '待读取'}</span></div>` +
           `<div class="note-body">${esc(n.text)}</div>` +
           `<div class="note-meta mono" title="UTC: ${esc(n.created_at)}">${esc(n.author)} · ${esc(fmtLocalTime(n.created_at))}</div></div>`
@@ -907,6 +925,250 @@
         }).join('')
       : '<div class="empty-hint">未挂载外部扩展面板</div>';
   }
+  function setAgentsMsg(text, isErr) {
+    const el = document.getElementById('agents-action-msg');
+    if (!el) return;
+    el.className = 'agents-toolbar-status' + (isErr ? ' err' : '');
+    el.textContent = text || '';
+  }
+
+  function renderAgentsRibbon() {
+    const cnt = agentsState.counts || {};
+    const managed = Number(cnt.managed || 0);
+    const alive = Number(cnt.watcher_alive || 0);
+    const disc = Number(cnt.discovered || 0);
+    const dot = document.getElementById('ribbon-agents-dot');
+    const val = document.getElementById('ribbon-agents-val');
+    const discEl = document.getElementById('ribbon-agents-discovered');
+    const tabBadge = document.getElementById('tab-agents-cnt');
+    if (isStatic) {
+      if (val) val.textContent = '静态快照（只读）';
+      if (tabBadge) tabBadge.textContent = '0';
+      return;
+    }
+    if (dot) dot.className = 'ribbon-dot ' + (alive > 0 ? 'tone-ok' : (disc > 0 ? 'tone-warn' : ''));
+    if (val) {
+      val.textContent = `${managed} 已纳管 · ${alive} 监听在线`;
+      val.title = `${managed} 个已纳管 Agent · ${alive} 个 0-Token 监听在线${disc ? ` · ${disc} 个待纳管窗口` : ''}`;
+    }
+    if (discEl) {
+      if (disc > 0) {
+        discEl.hidden = false;
+        discEl.textContent = `+${disc} 待纳管`;
+      } else {
+        discEl.hidden = true;
+      }
+    }
+    if (tabBadge) {
+      tabBadge.textContent = String(managed);
+      tabBadge.className = 'tab-badge mono' + (disc > 0 ? ' has-warn' : '');
+      tabBadge.title = `${managed} 已纳管 · ${alive} 监听在线${disc ? ` · ${disc} 待纳管` : ''}`;
+    }
+  }
+
+  function renderAgentBindForm(ag, isAdopt) {
+    const prefixes = (ag.owned_doc_prefixes || []).join(', ');
+    const nodes = (ag.owned_nodes || []).join(', ');
+    return `<form class="agent-inline-form" data-agent-bind-form="${esc(ag.agent_id)}">` +
+      `<div class="agent-form-grid">` +
+      `<label class="agent-form-field"><span>管辖文档前缀（逗号分隔）</span>` +
+      `<input type="text" name="owned_doc_prefixes" value="${esc(prefixes)}" placeholder="如 series/, guides/"></label>` +
+      `<label class="agent-form-field"><span>管辖任务节点（逗号分隔）</span>` +
+      `<input type="text" name="owned_nodes" value="${esc(nodes)}" placeholder="如 T-10, T-11"></label>` +
+      `<label class="agent-form-field"><span>职责角色 (role)</span>` +
+      `<input type="text" name="role" value="${esc(ag.role || '')}" placeholder="如 docs-owner / coordinator"></label>` +
+      `<label class="agent-form-check"><input type="checkbox" name="is_default_coordinator"${ag.is_default_coordinator ? ' checked' : ''}><span>设为默认主控 (is_default_coordinator)</span></label>` +
+      `</div><div class="agent-form-foot">` +
+      `<button type="button" class="act-btn" data-agent-cancel-form="1">取消</button>` +
+      `<button type="submit" class="primary-btn">${isAdopt ? '确认纳管并保存' : '保存绑定'}</button>` +
+      `</div></form>`;
+  }
+
+  function renderAgentDispatchForm(ag) {
+    return `<form class="agent-inline-form" data-agent-dispatch-form="${esc(ag.agent_id)}">` +
+      `<div class="agent-form-grid">` +
+      `<label class="agent-form-field"><span>协作消息</span>` +
+      `<textarea name="message" rows="2" required placeholder="输入要派发给 ${esc(ag.display_name || ag.agent_id)} 的协作指令…"></textarea></label>` +
+      `<div class="inbox-row">` +
+      `<select name="kind" aria-label="事件类型"><option value="request">request</option><option value="handoff">handoff</option><option value="notify">notify</option><option value="feedback">feedback</option></select>` +
+      `<input type="text" name="node_id" value="${esc(selectedId || '')}" placeholder="可选关联节点 ID">` +
+      `</div></div><div class="agent-form-foot">` +
+      `<button type="button" class="act-btn" data-agent-cancel-form="1">取消</button>` +
+      `<button type="submit" class="primary-btn">发送协作事件</button>` +
+      `</div></form>`;
+  }
+
+  function renderAgentsPanel() {
+    const managedEl = document.getElementById('managed-agents-list');
+    const discEl = document.getElementById('discovered-agents-list');
+    const evEl = document.getElementById('agent-events-list');
+    if (!managedEl || !discEl || !evEl) return;
+    if (isStatic) {
+      managedEl.innerHTML = '<div class="empty-hint">静态快照只读（运行 tt serve 查看实时托管 Agent 与路由）</div>';
+      discEl.innerHTML = '<div class="empty-hint">静态快照不可扫描工作空间窗口</div>';
+      evEl.innerHTML = '<div class="empty-hint">暂无协作事件</div>';
+      return;
+    }
+    const all = agentsState.agents || [];
+    const managed = all.filter(a => a && a.managed);
+    const discovered = all.filter(a => a && !a.managed);
+    document.getElementById('sec-managed-cnt').textContent = String(managed.length);
+    document.getElementById('sec-discovered-cnt').textContent = String(discovered.length);
+
+    managedEl.innerHTML = managed.length ? managed.map(ag => {
+      const kindLbl = AGENT_KIND_ZH[ag.kind] || ag.kind || '外部';
+      const rs = fmtRunState(ag.run_state);
+      const isRun = rs.toUpperCase() === 'RUNNING';
+      const watcherHtml = ag.watcher_alive
+        ? `<span class="agent-watcher-pill is-alive"><span class="agent-watcher-dot"></span>监听在线 PID ${esc(ag.watcher_pid)}</span>`
+        : `<span class="agent-watcher-pill"><span class="agent-watcher-dot"></span>未挂监听</span>`;
+      const modelChip = ag.model ? renderModelChip({ metadata: { model: ag.model } }) : '';
+      const defPill = ag.is_default_coordinator ? '<span class="agent-default-pill">默认主控</span>' : '';
+      const rsPill = rs ? `<span class="agent-state-pill${isRun ? ' is-running' : ''}">${esc(rs)}</span>` : '';
+      const metaBits = [
+        ag.role ? `<span class="owner-tag">${esc(ag.role)}</span>` : '',
+        ag.conversation_id ? `<span class="mono" title="conversation_id: ${esc(ag.conversation_id)}">conv:${esc(ag.conversation_id.slice(0, 8))}</span>` : ''
+      ].filter(Boolean).join('');
+      const prefChips = (ag.owned_doc_prefixes || []).map(p => `<span class="agent-prefix-chip" title="管辖文档前缀">${esc(p)}</span>`).join('');
+      const nodeChips = (ag.owned_nodes || []).map(nid => `<button type="button" class="dep-chip" data-jump-node="${esc(nid)}" title="跳转至节点 ${esc(nid)}">${esc(nid)}</button>`).join('');
+      const chipsHtml = (prefChips || nodeChips) ? `<div class="agent-chips-row">${prefChips}${nodeChips}</div>` : '';
+      const formHtml = openBindAgentId === ag.agent_id
+        ? renderAgentBindForm(ag, false)
+        : (openDispatchAgentId === ag.agent_id ? renderAgentDispatchForm(ag) : '');
+      return `<article class="agent-card${ag.is_default_coordinator ? ' is-default' : ''}">` +
+        `<div class="agent-card-head"><span class="agent-name">${esc(ag.display_name || ag.agent_id)}</span>` +
+        `<span class="node-id">${esc(ag.agent_id)}</span>` +
+        `<span class="agent-kind-pill kind-${esc(ag.kind || 'external')}">${esc(kindLbl)}</span>` +
+        `${defPill}${modelChip}${rsPill}${watcherHtml}</div>` +
+        (metaBits ? `<div class="agent-meta-row">${metaBits}</div>` : '') +
+        `${chipsHtml}` +
+        `<div class="agent-actions">` +
+        `<button type="button" class="act-btn" data-agent-toggle-bind="${esc(ag.agent_id)}">编辑绑定</button>` +
+        `<button type="button" class="act-btn" data-agent-toggle-dispatch="${esc(ag.agent_id)}">派发协作</button>` +
+        `<button type="button" class="act-btn" data-agent-copy-listen="${esc(ag.agent_id)}">复制监听命令</button>` +
+        `</div>${formHtml}</article>`;
+    }).join('') : '<div class="empty-hint">暂无已纳管 Agent。可点击下方「一键纳管」或运行 tt agent register --self 注册。</div>';
+
+    discEl.innerHTML = discovered.length ? discovered.map(ag => {
+      const rs = fmtRunState(ag.run_state);
+      const shortCid = ag.conversation_id ? ag.conversation_id.slice(0, 10) : ag.agent_id;
+      const seen = ag.last_seen_at ? fmtShortTime(ag.last_seen_at) : '';
+      const formHtml = openAdoptAgentId === ag.agent_id ? renderAgentBindForm(ag, true) : '';
+      return `<article class="agent-card is-discovered">` +
+        `<div class="agent-card-head"><span class="agent-name">${esc(ag.display_name || ag.agent_id)}</span>` +
+        `<span class="node-id" title="${esc(ag.conversation_id || ag.agent_id)}">${esc(shortCid)}</span>` +
+        (rs ? `<span class="agent-state-pill${rs.toUpperCase() === 'RUNNING' ? ' is-running' : ''}">${esc(rs)}</span>` : '') +
+        (seen ? `<span class="agent-ev-time mono" title="${esc(fmtLocalWithTz(ag.last_seen_at))}">${esc(seen)}</span>` : '') +
+        `</div><div class="agent-actions">` +
+        `<button type="button" class="primary-btn ui-update-btn" data-agent-toggle-adopt="${esc(ag.agent_id)}">一键纳管</button>` +
+        `<button type="button" class="act-btn" data-agent-delete="${esc(ag.agent_id)}">忽略</button>` +
+        `</div>${formHtml}</article>`;
+    }).join('') : '<div class="empty-hint">暂无未纳管的同工作空间窗口（点击右上角「扫描工作空间窗口」可即时发现）。</div>';
+
+    const evList = (agentEvents || []).slice(-15).reverse();
+    document.getElementById('sec-agent-events-cnt').textContent = String(evList.length);
+    evEl.innerHTML = evList.length ? evList.map(ev => {
+      const stCls = ev.status === 'done' ? 'st-done' : (ev.status === 'claimed' ? 'st-in_progress' : (ev.status === 'failed' ? 'st-blocked' : 'st-pending'));
+      const nodeChip = ev.node_id ? `<button type="button" class="dep-chip" data-jump-node="${esc(ev.node_id)}">${esc(ev.node_id)}</button>` : '';
+      return `<div class="agent-ev-card"><div class="agent-ev-head">` +
+        `<span class="node-id">${esc(ev.event_id)}</span>` +
+        `<span class="agent-ev-route">${esc(ev.from_agent || 'human')} → ${esc(ev.to_agent)}</span>` +
+        `${nodeChip}<span class="pill ${stCls}">${esc(EVENT_ST_ZH[ev.status] || ev.status)}</span>` +
+        `<span class="agent-ev-time mono">${esc(fmtShortTime(ev.updated_at || ev.created_at))}</span></div>` +
+        `<div class="agent-ev-msg">${esc(ev.message)}</div>` +
+        (ev.result ? `<div class="agent-ev-res">回执：${esc(ev.result)}</div>` : '') +
+        `</div>`;
+    }).join('') : '<div class="empty-hint">暂无跨 Agent 协作事件</div>';
+  }
+
+  function syncInboxTargetSelect() {
+    const sel = document.getElementById('inbox-target-agent');
+    const preview = document.getElementById('inbox-route-preview');
+    const bar = document.getElementById('inbox-route-bar');
+    if (!sel || !preview) return;
+    const managed = (agentsState.agents || []).filter(a => a && a.managed);
+    if (bar) bar.hidden = isStatic;
+    const prevVal = sel.value || '';
+    const rt = inboxRouteInfo.route || null;
+    const autoName = (rt && (rt.display_name || rt.agent_id)) || (managed.length ? '未匹配默认' : '默认收件箱');
+    sel.innerHTML = `<option value="">自动路由（${esc(autoName)}）</option>` +
+      managed.map(a => `<option value="${esc(a.agent_id)}">${esc(a.display_name || a.agent_id)}</option>`).join('');
+    if (prevVal && managed.some(a => a.agent_id === prevVal)) sel.value = prevVal;
+    const chosen = sel.value ? managed.find(a => a.agent_id === sel.value) : null;
+    if (chosen) {
+      preview.textContent = `将直达：${chosen.display_name || chosen.agent_id}（手动改派）`;
+      preview.title = `已手动改派至 ${chosen.agent_id}`;
+    } else if (rt && rt.agent_id) {
+      preview.textContent = `将直达：${rt.display_name || rt.agent_id}`;
+      preview.title = `匹配规则：${rt.matched_by || 'auto'}`;
+    } else {
+      preview.textContent = managed.length ? '将直达：默认收件箱（无匹配归属）' : '将直达：默认收件箱（尚未纳管 Agent）';
+      preview.title = '';
+    }
+  }
+
+  async function refreshInboxRoutePreview(nodeIdOpt) {
+    if (isStatic) return;
+    const inp = document.getElementById('inbox-node');
+    const nid = (nodeIdOpt != null ? String(nodeIdOpt) : (inp ? inp.value : '')).trim();
+    try {
+      const q = nid ? '?node_id=' + encodeURIComponent(nid) : '';
+      const r = await fetch('/api/agents/route' + q, { cache: 'no-store' });
+      if (!r.ok) return;
+      const data = await r.json();
+      inboxRouteInfo = { node_id: nid, route: (data && (data.node_route || data.route)) || null };
+      syncInboxTargetSelect();
+    } catch (_) {}
+  }
+
+  async function loadAgentsData(force) {
+    if (isStatic) {
+      renderAgentsRibbon();
+      renderAgentsPanel();
+      syncInboxTargetSelect();
+      return;
+    }
+    try {
+      const [ra, re] = await Promise.all([
+        fetch('/api/agents', { cache: 'no-store' }),
+        fetch('/api/agent-events?limit=15', { cache: 'no-store' })
+      ]);
+      if (ra.ok) {
+        const da = await ra.json();
+        if (da && Array.isArray(da.agents)) {
+          agentsState = { agents: da.agents, counts: da.counts || {} };
+        }
+      }
+      if (re.ok) {
+        const de = await re.json();
+        if (de && Array.isArray(de.events)) agentEvents = de.events;
+      }
+      const sig = JSON.stringify({ a: agentsState, e: agentEvents });
+      renderAgentsRibbon();
+      if (force || sig !== lastAgentsSig) {
+        lastAgentsSig = sig;
+        if (!hasOpenAgentForm()) renderAgentsPanel();
+        syncInboxTargetSelect();
+        refreshInboxRoutePreview();
+      }
+    } catch (_) {}
+  }
+
+  async function copyText(str) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(str);
+      return;
+    }
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+  }
+
   function switchTab(nextTab, scrollTargetId) {
     if (!VALID_TABS.has(nextTab)) return;
     activeTab = nextTab;
@@ -915,13 +1177,15 @@
       btn.classList.toggle('active', isAct);
       btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
     });
-    ['detail', 'inbox', 'telemetry'].forEach(t => {
+    ['detail', 'inbox', 'telemetry', 'agents'].forEach(t => {
       const panel = document.getElementById('panel-' + t);
       if (!panel) return;
       const isAct = t === activeTab;
       panel.hidden = !isAct;
       panel.classList.toggle('active', isAct);
     });
+    if (activeTab === 'agents' && !isStatic) loadAgentsData(false);
+    if (activeTab === 'inbox' && !isStatic) refreshInboxRoutePreview();
     if (scrollTargetId) {
       requestAnimationFrame(() => {
         const target = document.getElementById(scrollTargetId);
@@ -1021,10 +1285,85 @@
       const act = ribAct.getAttribute('data-ribbon-action');
       if (act === 'handles') {
         switchTab('telemetry', 'sec-handles');
+      } else if (act === 'agents') {
+        switchTab('agents');
       } else if (act === 'focus') {
         const activeId = payload && payload.tree && payload.tree.active_node_id;
         if (activeId) jumpToNode(activeId, 'detail');
         else switchTab('telemetry', 'sec-stack');
+      }
+      return;
+    }
+
+    const togBind = e.target.closest('[data-agent-toggle-bind]');
+    if (togBind) {
+      const id = togBind.getAttribute('data-agent-toggle-bind');
+      openBindAgentId = openBindAgentId === id ? null : id;
+      openDispatchAgentId = null;
+      openAdoptAgentId = null;
+      renderAgentsPanel();
+      return;
+    }
+
+    const togDisp = e.target.closest('[data-agent-toggle-dispatch]');
+    if (togDisp) {
+      const id = togDisp.getAttribute('data-agent-toggle-dispatch');
+      openDispatchAgentId = openDispatchAgentId === id ? null : id;
+      openBindAgentId = null;
+      openAdoptAgentId = null;
+      renderAgentsPanel();
+      return;
+    }
+
+    const togAdopt = e.target.closest('[data-agent-toggle-adopt]');
+    if (togAdopt) {
+      const id = togAdopt.getAttribute('data-agent-toggle-adopt');
+      openAdoptAgentId = openAdoptAgentId === id ? null : id;
+      openBindAgentId = null;
+      openDispatchAgentId = null;
+      renderAgentsPanel();
+      return;
+    }
+
+    if (e.target.closest('[data-agent-cancel-form]')) {
+      openBindAgentId = null;
+      openDispatchAgentId = null;
+      openAdoptAgentId = null;
+      renderAgentsPanel();
+      return;
+    }
+
+    const copyBtn = e.target.closest('[data-agent-copy-listen]');
+    if (copyBtn) {
+      const id = copyBtn.getAttribute('data-agent-copy-listen');
+      const cmd = `tt agent listen --id ${id} --api-base ${window.location.origin}`;
+      try {
+        await copyText(cmd);
+        const orig = copyBtn.textContent;
+        copyBtn.textContent = '已复制 ✓';
+        setAgentsMsg(`已复制监听命令：${cmd}`);
+        setTimeout(() => { copyBtn.textContent = orig; }, 1600);
+      } catch (_) {
+        setAgentsMsg('复制失败，请手动运行：' + cmd, true);
+      }
+      return;
+    }
+
+    const delBtn = e.target.closest('[data-agent-delete]');
+    if (delBtn && !isStatic) {
+      const id = delBtn.getAttribute('data-agent-delete');
+      try {
+        const r = await fetch(`/api/agents/${encodeURIComponent(id)}/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const d = await r.json();
+        if (d.ok) {
+          if (openAdoptAgentId === id) openAdoptAgentId = null;
+          setAgentsMsg(`已忽略并移除窗口 ${id}`);
+          await loadAgentsData(true);
+        } else {
+          setAgentsMsg('移除失败：' + (d.error || '未知错误'), true);
+        }
+      } catch (_) {
+        setAgentsMsg('网络请求失败，无法移除窗口', true);
       }
       return;
     }
@@ -1171,7 +1510,98 @@
     render();
   });
 
-  document.getElementById('btn-refresh').addEventListener('click', () => loadData(true));
+  document.getElementById('btn-refresh').addEventListener('click', () => { loadData(true); loadAgentsData(true); });
+  const btnRefreshAgents = document.getElementById('btn-refresh-agents');
+  if (btnRefreshAgents) btnRefreshAgents.addEventListener('click', () => loadAgentsData(true));
+  const btnDiscoverAgents = document.getElementById('btn-discover-agents');
+  if (btnDiscoverAgents) {
+    if (isStatic) btnDiscoverAgents.disabled = true;
+    btnDiscoverAgents.addEventListener('click', async () => {
+      if (isStatic) return;
+      btnDiscoverAgents.disabled = true;
+      setAgentsMsg('正在扫描工作空间窗口…');
+      try {
+        const r = await fetch('/api/agents/discover', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const d = await r.json();
+        if (d.skipped) setAgentsMsg('未配置本地发现环境：' + (d.reason || '已跳过'), true);
+        else if (d.ok) setAgentsMsg(`扫描完成：发现 ${d.discovered_count || 0} 个窗口（新增 ${(d.created || []).length}）`);
+        else setAgentsMsg('扫描失败：' + (d.error || '未知错误'), true);
+        await loadAgentsData(true);
+      } catch (_) {
+        setAgentsMsg('扫描请求失败，请检查服务是否在线', true);
+      } finally {
+        btnDiscoverAgents.disabled = false;
+      }
+    });
+  }
+
+  const panelAgentsEl = document.getElementById('panel-agents');
+  if (panelAgentsEl) {
+    panelAgentsEl.addEventListener('submit', async e => {
+      const bindForm = e.target.closest('[data-agent-bind-form]');
+      if (bindForm) {
+        e.preventDefault();
+        if (isStatic) return;
+        const id = bindForm.getAttribute('data-agent-bind-form');
+        const body = {
+          managed: true,
+          owned_doc_prefixes: splitCsv(bindForm.elements.owned_doc_prefixes.value),
+          owned_nodes: splitCsv(bindForm.elements.owned_nodes.value),
+          role: String(bindForm.elements.role.value || '').trim(),
+          is_default_coordinator: Boolean(bindForm.elements.is_default_coordinator.checked)
+        };
+        try {
+          const r = await fetch(`/api/agents/${encodeURIComponent(id)}/bind`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+          const d = await r.json();
+          if (d.ok) {
+            openBindAgentId = null;
+            openAdoptAgentId = null;
+            setAgentsMsg(`已更新 ${id} 纳管与路由绑定`);
+            await loadAgentsData(true);
+            await refreshInboxRoutePreview();
+          } else {
+            setAgentsMsg('保存失败：' + (d.error || '未知错误'), true);
+          }
+        } catch (_) {
+          setAgentsMsg('网络请求失败，保存绑定失败', true);
+        }
+        return;
+      }
+      const dispForm = e.target.closest('[data-agent-dispatch-form]');
+      if (dispForm) {
+        e.preventDefault();
+        if (isStatic) return;
+        const id = dispForm.getAttribute('data-agent-dispatch-form');
+        const message = String(dispForm.elements.message.value || '').trim();
+        if (!message) return;
+        const body = {
+          from_agent: 'human-ui',
+          to_agent: id,
+          kind: String(dispForm.elements.kind.value || 'request'),
+          node_id: String(dispForm.elements.node_id.value || '').trim(),
+          message
+        };
+        try {
+          const r = await fetch('/api/agent-events', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+          const d = await r.json();
+          if (d.ok) {
+            openDispatchAgentId = null;
+            setAgentsMsg(`已派发协作事件 ${(d.event && d.event.event_id) || ''} → ${id}`);
+            await loadAgentsData(true);
+          } else {
+            setAgentsMsg('派发失败：' + (d.error || '未知错误'), true);
+          }
+        } catch (_) {
+          setAgentsMsg('网络请求失败，派发协作失败', true);
+        }
+      }
+    });
+  }
+
+  const inboxNodeInput = document.getElementById('inbox-node');
+  if (inboxNodeInput) inboxNodeInput.addEventListener('input', () => refreshInboxRoutePreview(inboxNodeInput.value));
+  const inboxTargetSel = document.getElementById('inbox-target-agent');
+  if (inboxTargetSel) inboxTargetSel.addEventListener('change', () => syncInboxTargetSelect());
   const btnReloadNow = document.getElementById('btn-reload-now');
   if (btnReloadNow) btnReloadNow.addEventListener('click', () => triggerReload());
   const btnReloadLater = document.getElementById('btn-reload-later');
@@ -1189,14 +1619,21 @@
     if (!text) return;
     const node_id = document.getElementById('inbox-node').value.trim();
     const action = document.getElementById('inbox-action').value;
+    const targetSel = document.getElementById('inbox-target-agent');
+    const target_agent_id = targetSel ? String(targetSel.value || '').trim() : '';
     const msg = document.getElementById('inbox-msg');
     try {
-      const r = await fetch('/api/inbox', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ node_id, text, action }) });
+      const reqBody = { node_id, text, action };
+      if (target_agent_id) reqBody.target_agent_id = target_agent_id;
+      const r = await fetch('/api/inbox', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(reqBody) });
       const res = await r.json();
       if (res.ok) {
         textEl.value = '';
+        if (targetSel) targetSel.value = '';
+        syncInboxTargetSelect();
+        const dst = res.target_agent_name || res.target_agent_id;
         msg.className = 'form-msg';
-        msg.textContent = `已写入 ${res.note_id}，Agent 下一轮将自动读取`;
+        msg.textContent = `已写入 ${res.note_id}${dst ? ' → ' + dst : ''}，Agent 下一轮将自动读取`;
         if (pendingUiReload) {
           triggerReload();
           return;
@@ -1215,11 +1652,12 @@
   syncFilterTabs(null);
   switchTab(activeTab);
   loadData();
+  loadAgentsData(true);
   if (!isStatic) {
-    setInterval(loadData, 2000);
+    setInterval(() => { loadData(); loadAgentsData(false); }, 2000);
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') loadData(false);
+      if (document.visibilityState === 'visible') { loadData(false); loadAgentsData(false); }
     });
-    window.addEventListener('focus', () => loadData(false));
+    window.addEventListener('focus', () => { loadData(false); loadAgentsData(false); });
   }
 })();

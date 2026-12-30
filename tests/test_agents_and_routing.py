@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -112,6 +113,63 @@ class TestAgentRegistryAndRouting(unittest.TestCase):
         self.assertIsNone(ag_store.get("editor"))
         with self.assertRaises(KeyError):
             ag_store.delete("editor")
+
+    def test_register_merges_discovered_placeholder_and_sync_avoids_duplicates(self) -> None:
+        ag_store = AgentStore(self.store)
+        # Step 1: Discovery creates an unmanaged placeholder for conv-shared-01
+        ag_store.sync_discovered_agents(
+            [
+                {
+                    "conversation_id": "conv-shared-01",
+                    "display_name": "Discovered Draft Window",
+                    "project_id": "proj-alpha",
+                    "parent_conversation_id": "conv-parent-00",
+                    "run_state": "RUN_STATE_RUNNING",
+                }
+            ]
+        )
+        before = ag_store.list()
+        self.assertEqual(len(before), 1)
+        self.assertFalse(before[0]["managed"])
+        self.assertTrue(before[0]["agent_id"].startswith("ag-"))
+
+        # Step 2: Registering managed=True with same conversation_id merges & cleans placeholder
+        reg = ag_store.upsert(
+            "series-editor",
+            display_name="Series Editorial Agent",
+            kind="standalone",
+            runtime="antigravity",
+            conversation_id="conv-shared-01",
+            owned_doc_prefixes=["series/"],
+            managed=True,
+        )
+        self.assertTrue(reg["managed"])
+        self.assertEqual(reg["agent_id"], "series-editor")
+        self.assertEqual(reg["run_state"], "RUN_STATE_RUNNING")
+        self.assertEqual(reg["project_id"], "proj-alpha")
+        self.assertEqual(reg["parent_conversation_id"], "conv-parent-00")
+        after = ag_store.list()
+        self.assertEqual(len(after), 1)
+        self.assertEqual(after[0]["agent_id"], "series-editor")
+
+        # Step 3: Subsequent discovery sync matches managed record by conversation_id with zero duplicates
+        sync_res = ag_store.sync_discovered_agents(
+            [
+                {
+                    "conversation_id": "conv-shared-01",
+                    "display_name": "Series Editorial Live",
+                    "project_id": "proj-alpha",
+                    "run_state": "RUN_STATE_IDLE",
+                }
+            ]
+        )
+        self.assertEqual(sync_res["created"], [])
+        self.assertEqual(sync_res["updated"], ["series-editor"])
+        final_agents = ag_store.list()
+        self.assertEqual(len(final_agents), 1)
+        self.assertTrue(final_agents[0]["managed"])
+        self.assertEqual(final_agents[0]["run_state"], "RUN_STATE_IDLE")
+        self.assertEqual(final_agents[0]["owned_doc_prefixes"], ["series/"])
 
     def test_longest_doc_prefix_and_ancestor_node_routing_with_fallback(self) -> None:
         ag_store = AgentStore(self.store)
@@ -349,6 +407,17 @@ class TestAgentRestAndAutoRouting(unittest.TestCase):
         self.assertEqual(c, 200)
         self.assertEqual(dn["event"]["status"], "done")
         self.assertEqual(dn["event"]["result"], "Polished and verified")
+
+        # GET /api/agent-events?limit=1 returns only the latest 1 event
+        _http_json(
+            f"{self.base}/api/agent-events",
+            method="POST",
+            payload={"from_agent": "coord", "to_agent": "series-ed", "message": "Second ping"},
+        )
+        c_lim, ev_lim = _http_json(f"{self.base}/api/agent-events?limit=1")
+        self.assertEqual(c_lim, 200)
+        self.assertEqual(len(ev_lim["events"]), 1)
+        self.assertEqual(ev_lim["events"][0]["event_id"], "EV-0002")
 
 
 class TestAgentListenerIsolationAndDiscovery(unittest.TestCase):
@@ -614,6 +683,66 @@ class TestAgentListenerIsolationAndDiscovery(unittest.TestCase):
         finally:
             mock_srv.shutdown()
             mock_srv.server_close()
+
+
+class TestManagedAgentsUiAndNamespaceContracts(unittest.TestCase):
+    def test_main_board_and_annotator_agent_ui_contracts(self) -> None:
+        ui_dir = REPO_ROOT / "ui"
+        index_html = (ui_dir / "index.html").read_text(encoding="utf-8")
+        app_js = (ui_dir / "app.js").read_text(encoding="utf-8")
+        ann_js = (ui_dir / "doc_annotator.js").read_text(encoding="utf-8")
+
+        for token in (
+            'id="ribbon-agents"',
+            'id="tab-btn-agents"',
+            'id="panel-agents"',
+            'id="managed-agents-list"',
+            'id="discovered-agents-list"',
+            'id="agent-events-list"',
+            'id="inbox-route-bar"',
+            'id="inbox-target-agent"',
+        ):
+            self.assertIn(token, index_html)
+
+        for token in (
+            "/api/agents",
+            "/api/agent-events?limit=15",
+            "/api/agents/route",
+            "tt agent listen --id ",
+            "target_agent_id",
+            "data-agent-bind-form",
+            "data-agent-dispatch-form",
+        ):
+            self.assertIn(token, app_js)
+
+        for token in (
+            "/api/agents/route?",
+            "/api/agents?managed_only=1",
+            "tt-ann-target-select",
+            "target_agent_id",
+            "target_agent_name",
+            "claimed_by",
+        ):
+            self.assertIn(token, ann_js)
+
+    def test_doc_annotator_css_namespace_isolation(self) -> None:
+        css = (REPO_ROOT / "ui" / "doc_annotator.css").read_text(encoding="utf-8")
+        cleaned = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+        cleaned = re.sub(r"@keyframes\s+tt-ann-[^{]+\{(?:[^{}]|\{[^{}]*\})*\}", "", cleaned, flags=re.S)
+        cleaned = re.sub(r"@media[^{]+\{", "", cleaned)
+        for match in re.finditer(r"([^{}@]+)\{", cleaned):
+            header = match.group(1).strip()
+            if not header:
+                continue
+            for sel in header.split(","):
+                s = sel.strip()
+                if not s:
+                    continue
+                self.assertRegex(
+                    s,
+                    r"^(#tt-ann-|\.tt-ann-|mark\.tt-ann-)",
+                    f"Unscoped CSS selector leaked outside tt-ann-* namespace: {s!r}",
+                )
 
 
 if __name__ == "__main__":
