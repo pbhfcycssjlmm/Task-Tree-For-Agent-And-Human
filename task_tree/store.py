@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 from dataclasses import asdict, dataclass, field
@@ -17,13 +18,51 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
-from .models import FocusFrame, HumanNote, SCHEMA_VERSION, TaskNode, utc_now
+from .models import FocusFrame, HumanNote, SCHEMA_VERSION, TaskNode, VALID_INBOX_ACTIONS, utc_now
 
 DEFAULT_DIRNAME = ".tasktree"
 TREE_FILENAME = "tree.json"
 EVENTS_FILENAME = "events.jsonl"
 LOCK_FILENAME = ".lock"
 _POST_SAVE_SKIP_EVENTS = frozenset({"init", "ext_set", "ext_delete"})
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Cross-platform OS PID liveness probe (POSIX kill(0), Windows OpenProcess)."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        process_query_limited_info = 0x1000
+        still_active = 259
+        error_access_denied = 5
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.OpenProcess(process_query_limited_info, False, int(pid))
+        if not handle:
+            return ctypes.get_last_error() == error_access_denied
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == still_active
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 @dataclass
@@ -189,3 +228,90 @@ class TreeStore:
             except json.JSONDecodeError:
                 continue
         return out
+
+
+def add_inbox_note(
+    root: Path | str | TreeStore,
+    node_id: str,
+    text: str,
+    *,
+    author: str = "human",
+    action: str = "comment",
+    target_agent_id: str = "",
+    target_agent_name: str = "",
+) -> HumanNote:
+    """Append a Human Inbox note with automatic agent routing when target_agent_id is omitted."""
+    from .agents import AgentStore, resolve_node_route
+
+    store = root if isinstance(root, TreeStore) else TreeStore(root)
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        raise ValueError("Human note text must be non-empty")
+    if action not in VALID_INBOX_ACTIONS:
+        raise ValueError(f"Invalid inbox action {action!r}; expected {VALID_INBOX_ACTIONS}")
+    req_agent_id = str(target_agent_id or "").strip()
+    req_agent_name = str(target_agent_name or "").strip()
+    with store.lock():
+        doc = store.load()
+        if node_id and node_id not in doc.nodes:
+            raise KeyError(f"Node {node_id!r} not found")
+        resolved_agent_id = req_agent_id
+        resolved_agent_name = req_agent_name
+        if resolved_agent_id:
+            if not resolved_agent_name:
+                ag = AgentStore(store).get(resolved_agent_id)
+                if ag:
+                    resolved_agent_name = str(ag.get("display_name") or resolved_agent_id)
+        else:
+            route = resolve_node_route(store, node_id, doc.nodes)
+            if route.get("agent_id"):
+                resolved_agent_id = str(route["agent_id"])
+                resolved_agent_name = str(route.get("display_name") or resolved_agent_id)
+        nid = f"N-{doc.next_note_seq}"
+        doc.next_note_seq += 1
+        note = HumanNote(
+            note_id=nid,
+            node_id=node_id,
+            author=str(author or "human").strip() or "human",
+            text=cleaned,
+            action=action,
+            target_agent_id=resolved_agent_id,
+            target_agent_name=resolved_agent_name,
+        )
+        doc.human_inbox.append(note)
+        evt: dict[str, Any] = {"type": "human_note", "note_id": nid, "node_id": node_id, "action": action}
+        if resolved_agent_id:
+            evt["target_agent_id"] = resolved_agent_id
+        store.save(doc, event=evt)
+        return note
+
+
+def claim_inbox_note_for_agent(
+    root: Path | str | TreeStore,
+    note_id: str,
+    agent_id: str,
+) -> HumanNote:
+    """Atomically mark an unacked inbox note as claimed for routed delivery to an agent."""
+    store = root if isinstance(root, TreeStore) else TreeStore(root)
+    nid = str(note_id or "").strip()
+    aid = str(agent_id or "").strip()
+    if not aid:
+        raise ValueError("agent_id must be non-empty")
+    with store.lock():
+        doc = store.load()
+        for note in doc.human_inbox:
+            if note.note_id == nid:
+                if note.acked:
+                    raise ValueError(f"Human note {nid!r} is already acknowledged")
+                if note.routed_claimed_by:
+                    raise ValueError(
+                        f"Human note {nid!r} is already claimed by {note.routed_claimed_by!r}"
+                    )
+                note.routed_claimed_by = aid
+                note.routed_claimed_at = utc_now()
+                store.save(
+                    doc,
+                    event={"type": "human_note_routed_claim", "note_id": nid, "agent_id": aid},
+                )
+                return note
+        raise KeyError(f"Human note {nid!r} not found")

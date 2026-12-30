@@ -147,6 +147,10 @@ class HumanNote:
     acked: bool = False
     created_at: str = field(default_factory=utc_now)
     acked_at: str = ""
+    target_agent_id: str = ""
+    target_agent_name: str = ""
+    routed_claimed_by: str = ""
+    routed_claimed_at: str = ""
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "HumanNote":
@@ -159,6 +163,10 @@ class HumanNote:
             acked=bool(d.get("acked", False)),
             created_at=str(d.get("created_at") or utc_now()),
             acked_at=str(d.get("acked_at", "")),
+            target_agent_id=str(d.get("target_agent_id", "")),
+            target_agent_name=str(d.get("target_agent_name", "")),
+            routed_claimed_by=str(d.get("routed_claimed_by", "")),
+            routed_claimed_at=str(d.get("routed_claimed_at", "")),
         )
 
 

@@ -31,7 +31,7 @@ from .models import (
     VALID_STATUSES,
     utc_now,
 )
-from .store import TreeDoc, TreeStore
+from .store import TreeDoc, TreeStore, add_inbox_note, claim_inbox_note_for_agent, is_pid_alive
 
 
 class TaskTreeEngine:
@@ -150,42 +150,7 @@ class TaskTreeEngine:
 
     @staticmethod
     def _is_pid_alive(pid: int) -> bool:
-        if isinstance(pid, bool) or pid <= 0:
-            return False
-        if sys.platform == "win32":
-            # Never call os.kill(pid, 0) on Windows: signal 0 is CTRL_C_EVENT
-            # and can interrupt console processes or falsely fail with OSError.
-            import ctypes
-
-            process_query_limited_info = 0x1000
-            still_active = 259
-            error_access_denied = 5
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-            kernel32.OpenProcess.restype = ctypes.c_void_p
-            kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
-            kernel32.GetExitCodeProcess.restype = ctypes.c_int
-            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-            kernel32.CloseHandle.restype = ctypes.c_int
-            handle = kernel32.OpenProcess(process_query_limited_info, False, int(pid))
-            if not handle:
-                return ctypes.get_last_error() == error_access_denied
-            try:
-                exit_code = ctypes.c_ulong(0)
-                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                    return exit_code.value == still_active
-                return True
-            finally:
-                kernel32.CloseHandle(handle)
-        try:
-            os.kill(pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        except OSError:
-            return False
+        return is_pid_alive(pid)
 
     @staticmethod
     def _probe_heartbeat_file(
@@ -841,22 +806,28 @@ class TaskTreeEngine:
 
     # --- Human Inbox (asynchronous human -> agent steering) ----------------
 
-    def add_human_note(self, node_id: str, text: str, *, author: str = "human", action: str = "comment") -> HumanNote:
-        cleaned = text.strip()
-        if not cleaned:
-            raise ValueError("Human note text must be non-empty")
-        if action not in VALID_INBOX_ACTIONS:
-            raise ValueError(f"Invalid inbox action {action!r}; expected {VALID_INBOX_ACTIONS}")
-        with self.store.lock():
-            doc = self.store.load()
-            if node_id and node_id not in doc.nodes:
-                raise KeyError(f"Node {node_id!r} not found")
-            nid = f"N-{doc.next_note_seq}"
-            doc.next_note_seq += 1
-            note = HumanNote(note_id=nid, node_id=node_id, author=author, text=cleaned, action=action)
-            doc.human_inbox.append(note)
-            self.store.save(doc, event={"type": "human_note", "note_id": nid, "node_id": node_id, "action": action})
-            return note
+    def add_human_note(
+        self,
+        node_id: str,
+        text: str,
+        *,
+        author: str = "human",
+        action: str = "comment",
+        target_agent_id: str = "",
+        target_agent_name: str = "",
+    ) -> HumanNote:
+        return add_inbox_note(
+            self.store,
+            node_id,
+            text,
+            author=author,
+            action=action,
+            target_agent_id=target_agent_id,
+            target_agent_name=target_agent_name,
+        )
+
+    def claim_inbox_note_for_agent(self, note_id: str, agent_id: str) -> HumanNote:
+        return claim_inbox_note_for_agent(self.store, note_id, agent_id)
 
     def list_human_notes(self, *, unread_only: bool = False) -> list[HumanNote]:
         doc = self.store.load()

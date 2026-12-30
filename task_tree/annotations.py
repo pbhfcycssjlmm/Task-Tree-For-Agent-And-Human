@@ -75,6 +75,8 @@ class Annotation:
     author: str = "human"
     target_node_id: str = ""
     target_conversation_id: str = ""
+    target_agent_id: str = ""
+    target_agent_name: str = ""
     status: str = "pending"
     claimed_by: str = ""
     claimed_at: str = ""
@@ -102,6 +104,8 @@ class Annotation:
             author=str(d.get("author") or "human"),
             target_node_id=str(d.get("target_node_id", "")),
             target_conversation_id=str(d.get("target_conversation_id", "")),
+            target_agent_id=str(d.get("target_agent_id", "")),
+            target_agent_name=str(d.get("target_agent_name", "")),
             status=str(d.get("status") or "pending"),
             claimed_by=str(d.get("claimed_by", "")),
             claimed_at=str(d.get("claimed_at", "")),
@@ -205,6 +209,7 @@ class AnnotationStore:
         status: str | Iterable[str] | None = None,
         target_node_id: str | None = None,
         target_conversation_id: str | None = None,
+        target_agent_id: str | None = None,
     ) -> list[dict[str, Any]]:
         norm_page = normalize_page_path(page_path) if page_path is not None and page_path != "" else None
         allowed_statuses: set[str] | None = None
@@ -226,6 +231,8 @@ class AnnotationStore:
                     continue
                 if target_conversation_id and ann.target_conversation_id != target_conversation_id:
                     continue
+                if target_agent_id and ann.target_agent_id != target_agent_id:
+                    continue
                 out.append(ann.to_dict())
             return out
 
@@ -241,6 +248,8 @@ class AnnotationStore:
         author: str = "human",
         target_node_id: str = "",
         target_conversation_id: str = "",
+        target_agent_id: str = "",
+        target_agent_name: str = "",
     ) -> dict[str, Any]:
         norm_page = normalize_page_path(page_path)
         if not norm_page:
@@ -263,6 +272,8 @@ class AnnotationStore:
                 author=str(author or "human").strip() or "human",
                 target_node_id=str(target_node_id or "").strip(),
                 target_conversation_id=str(target_conversation_id or "").strip(),
+                target_agent_id=str(target_agent_id or "").strip(),
+                target_agent_name=str(target_agent_name or "").strip(),
                 status="pending",
                 created_at=now,
                 updated_at=now,
@@ -351,12 +362,14 @@ def list_annotations(
     status: str | Iterable[str] | None = None,
     target_node_id: str | None = None,
     target_conversation_id: str | None = None,
+    target_agent_id: str | None = None,
 ) -> list[dict[str, Any]]:
     return AnnotationStore(root).list(
         page_path=page_path,
         status=status,
         target_node_id=target_node_id,
         target_conversation_id=target_conversation_id,
+        target_agent_id=target_agent_id,
     )
 
 
@@ -372,6 +385,8 @@ def create_annotation(
     author: str = "human",
     target_node_id: str = "",
     target_conversation_id: str = "",
+    target_agent_id: str = "",
+    target_agent_name: str = "",
 ) -> dict[str, Any]:
     return AnnotationStore(root).create(
         page_path=page_path,
@@ -383,6 +398,8 @@ def create_annotation(
         author=author,
         target_node_id=target_node_id,
         target_conversation_id=target_conversation_id,
+        target_agent_id=target_agent_id,
+        target_agent_name=target_agent_name,
     )
 
 
