@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import html as html_lib
 import json
+import mimetypes
 import os
+import re
 import subprocess
 import threading
 import time
@@ -14,11 +17,94 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from .annotations import (
+    AnnotationStore,
+    compute_doc_version,
+    normalize_page_path,
+    resolve_doc_path,
+)
 from .engine import TaskTreeEngine
 from .store import TreeStore
 
 UI_DIR = Path(__file__).resolve().parent.parent / "ui"
 _UI_ASSET_FILES = ("index.html", "app.css", "app.js")
+_ANN_ACTION_RE = re.compile(r"^/api/annotations/([^/]+)/(claim|apply|resolve)$")
+_BODY_CLOSE_RE = re.compile(r"</body\s*>", re.IGNORECASE)
+_HTML_CLOSE_RE = re.compile(r"</html\s*>", re.IGNORECASE)
+
+
+def _guess_mime(path: Path) -> str:
+    ext = path.suffix.lower()
+    explicit = {
+        ".html": "text/html; charset=utf-8",
+        ".htm": "text/html; charset=utf-8",
+        ".css": "text/css; charset=utf-8",
+        ".js": "application/javascript; charset=utf-8",
+        ".mjs": "application/javascript; charset=utf-8",
+        ".json": "application/json; charset=utf-8",
+        ".svg": "image/svg+xml",
+        ".md": "text/markdown; charset=utf-8",
+        ".txt": "text/plain; charset=utf-8",
+    }
+    if ext in explicit:
+        return explicit[ext]
+    ctype, _ = mimetypes.guess_type(str(path))
+    return ctype or "application/octet-stream"
+
+
+def inject_annotator_overlay(
+    html_text: str,
+    *,
+    page_path: str,
+    default_target_node: str = "",
+    default_target_conv: str = "",
+) -> bytes:
+    """Inject annotation overlay assets in memory before </body> (never writes to disk)."""
+    cfg = {
+        "page_path": page_path,
+        "api_base": "",
+        "default_target_node": default_target_node,
+        "default_target_conv": default_target_conv,
+        "poll_interval_ms": 1500,
+    }
+    cfg_json = json.dumps(cfg, ensure_ascii=False).replace("</", "<\\/")
+    snippet = (
+        f'\n<script id="tt-annotator-config" type="application/json">{cfg_json}</script>\n'
+        '<link rel="stylesheet" href="/_tt/doc_annotator.css">\n'
+        '<script src="/_tt/doc_annotator.js" defer></script>\n'
+    )
+    matches = list(_BODY_CLOSE_RE.finditer(html_text))
+    if matches:
+        idx = matches[-1].start()
+        return (html_text[:idx] + snippet + html_text[idx:]).encode("utf-8")
+    html_matches = list(_HTML_CLOSE_RE.finditer(html_text))
+    if html_matches:
+        idx = html_matches[-1].start()
+        return (html_text[:idx] + snippet + html_text[idx:]).encode("utf-8")
+    return (html_text + snippet).encode("utf-8")
+
+
+def _render_docs_dir_index(dir_path: Path, rel_dir: str) -> bytes:
+    title = f"/docs/{rel_dir}" if rel_dir else "/docs/"
+    entries: list[str] = []
+    if rel_dir:
+        entries.append('<li><a href="../">../</a></li>')
+    for child in sorted(dir_path.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+        if child.name.startswith("."):
+            continue
+        suffix = "/" if child.is_dir() else ""
+        href = urllib.parse.quote(child.name) + suffix
+        label = html_lib.escape(child.name + suffix)
+        entries.append(f'<li><a href="{href}">{label}</a></li>')
+    body = (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        f"<title>{html_lib.escape(title)}</title>"
+        "<style>body{font-family:system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;color:#0f172a}"
+        "h1{font-size:18px;font-weight:650}ul{list-style:none;padding:0}li{padding:6px 0;border-bottom:1px solid #e2e8f0}"
+        "a{color:#1d4ed8;text-decoration:none}a:hover{text-decoration:underline}</style></head><body>"
+        f"<h1>{html_lib.escape(title)}</h1><ul>{''.join(entries)}</ul></body></html>"
+    )
+    return body.encode("utf-8")
 
 
 def compute_ui_version(ui_dir: Path = UI_DIR) -> str:
@@ -75,10 +161,15 @@ def make_handler(
     *,
     sync_cmd: str = "",
     sync_interval_sec: float = 15.0,
+    docs_dir: Path | str | None = None,
+    default_target_node: str = "",
+    default_target_conv: str = "",
 ) -> type[BaseHTTPRequestHandler]:
     last_sync_mtime: list[float] = [-1.0]
     last_sync_at: list[float] = [0.0]
     sync_lock = threading.Lock()
+    docs_root = Path(docs_dir).resolve() if docs_dir and str(docs_dir).strip() else None
+    ann_store = AnnotationStore(store)
 
     def _maybe_sync() -> None:
         cmd = sync_cmd.strip()
@@ -111,14 +202,62 @@ def make_handler(
             self.end_headers()
             self.wfile.write(raw)
 
-        def _send_file(self, path: Path, ctype: str) -> None:
-            raw = path.read_bytes()
-            self.send_response(200)
+        def _send_bytes(self, raw: bytes, ctype: str, status: int = 200) -> None:
+            self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+
+        def _send_file(self, path: Path, ctype: str) -> None:
+            self._send_bytes(path.read_bytes(), ctype, status=200)
+
+        def _send_redirect(self, location: str) -> None:
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", location)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _serve_docs(self, parsed: urllib.parse.ParseResult) -> None:
+            if docs_root is None:
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            if parsed.path == "/docs":
+                return self._send_redirect("/docs/")
+            raw_rel = urllib.parse.unquote(parsed.path[len("/docs/"):])
+            try:
+                norm_rel = normalize_page_path(raw_rel)
+                target = resolve_doc_path(docs_root, raw_rel)
+            except (PermissionError, ValueError) as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, status=403)
+            if target.is_dir():
+                if norm_rel and not parsed.path.endswith("/"):
+                    return self._send_redirect(parsed.path + "/")
+                index_file = target / "index.html"
+                if index_file.is_file():
+                    page_rel = f"{norm_rel}/index.html" if norm_rel else "index.html"
+                    html_txt = index_file.read_text(encoding="utf-8", errors="replace")
+                    body = inject_annotator_overlay(
+                        html_txt,
+                        page_path=page_rel,
+                        default_target_node=default_target_node,
+                        default_target_conv=default_target_conv,
+                    )
+                    return self._send_bytes(body, "text/html; charset=utf-8")
+                return self._send_bytes(_render_docs_dir_index(target, norm_rel), "text/html; charset=utf-8")
+            if not target.is_file():
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            if target.suffix.lower() in (".html", ".htm"):
+                html_txt = target.read_text(encoding="utf-8", errors="replace")
+                body = inject_annotator_overlay(
+                    html_txt,
+                    page_path=norm_rel,
+                    default_target_node=default_target_node,
+                    default_target_conv=default_target_conv,
+                )
+                return self._send_bytes(body, "text/html; charset=utf-8")
+            return self._send_file(target, _guess_mime(target))
 
         def _read_json(self) -> dict[str, Any]:
             n = int(self.headers.get("Content-Length", "0") or 0)
@@ -132,6 +271,42 @@ def make_handler(
                 return self._send_file(UI_DIR / "app.css", "text/css; charset=utf-8")
             if parsed.path == "/app.js":
                 return self._send_file(UI_DIR / "app.js", "application/javascript; charset=utf-8")
+            if parsed.path == "/_tt/doc_annotator.css":
+                return self._send_file(UI_DIR / "doc_annotator.css", "text/css; charset=utf-8")
+            if parsed.path == "/_tt/doc_annotator.js":
+                return self._send_file(UI_DIR / "doc_annotator.js", "application/javascript; charset=utf-8")
+            if parsed.path == "/docs" or parsed.path.startswith("/docs/"):
+                return self._serve_docs(parsed)
+            if parsed.path == "/api/annotations":
+                qs = urllib.parse.parse_qs(parsed.query)
+                page_path = (qs.get("path") or qs.get("page_path") or [None])[0]
+                status_f = (qs.get("status") or [None])[0]
+                node_f = (qs.get("target_node_id") or [None])[0]
+                conv_f = (qs.get("target_conversation_id") or [None])[0]
+                try:
+                    items = ann_store.list(
+                        page_path=page_path,
+                        status=status_f,
+                        target_node_id=node_f,
+                        target_conversation_id=conv_f,
+                    )
+                    return self._send_json({"ok": True, "annotations": items})
+                except PermissionError as exc:
+                    return self._send_json({"ok": False, "error": str(exc)}, status=403)
+                except ValueError as exc:
+                    return self._send_json({"ok": False, "error": str(exc)}, status=400)
+            if parsed.path == "/api/docs/version":
+                qs = urllib.parse.parse_qs(parsed.query)
+                rel_path = (qs.get("path") or [""])[0]
+                if not str(rel_path).strip():
+                    return self._send_json({"ok": False, "error": "Missing query parameter: path"}, status=400)
+                try:
+                    ver = compute_doc_version(docs_root, rel_path, store)
+                    return self._send_json({"ok": True, **ver})
+                except PermissionError as exc:
+                    return self._send_json({"ok": False, "error": str(exc)}, status=403)
+                except ValueError as exc:
+                    return self._send_json({"ok": False, "error": str(exc)}, status=400)
             if parsed.path == "/api/tree":
                 try:
                     _maybe_sync()
@@ -145,6 +320,36 @@ def make_handler(
             eng = TaskTreeEngine(store)
             try:
                 body = self._read_json()
+                if parsed.path == "/api/annotations":
+                    ann = ann_store.create(
+                        page_path=str(body.get("page_path", "")),
+                        comment=str(body.get("comment", "")),
+                        selected_text=str(body.get("selected_text", "")),
+                        context_before=str(body.get("context_before", "")),
+                        context_after=str(body.get("context_after", "")),
+                        heading_anchor=str(body.get("heading_anchor", "")),
+                        author=str(body.get("author") or "human"),
+                        target_node_id=str(body.get("target_node_id") or default_target_node),
+                        target_conversation_id=str(body.get("target_conversation_id") or default_target_conv),
+                    )
+                    return self._send_json({"ok": True, "annotation": ann})
+                m = _ANN_ACTION_RE.match(parsed.path)
+                if m:
+                    aid = urllib.parse.unquote(m.group(1))
+                    action = m.group(2)
+                    if action == "claim":
+                        ann = ann_store.claim(aid, claimed_by=str(body.get("claimed_by") or "agent"))
+                    elif action == "apply":
+                        ann = ann_store.apply(
+                            aid,
+                            summary=str(body.get("summary") or body.get("applied_summary") or ""),
+                            applied_by=str(body.get("applied_by") or ""),
+                            file_sha=str(body.get("file_sha") or ""),
+                            docs_dir=docs_root,
+                        )
+                    else:
+                        ann = ann_store.resolve(aid)
+                    return self._send_json({"ok": True, "annotation": ann})
                 if parsed.path == "/api/inbox":
                     note = eng.add_human_note(
                         str(body.get("node_id", "")),
@@ -171,15 +376,40 @@ def make_handler(
                     restored = eng.pop_focus(note=str(body.get("note") or "human pop"))
                     return self._send_json({"ok": True, "restored": restored})
                 self.send_error(HTTPStatus.NOT_FOUND)
+            except KeyError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=404)
+            except PermissionError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=403)
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=400)
 
     return Handler
 
 
-def run_server(store: TreeStore, host: str = "127.0.0.1", port: int = 8787, *, sync_cmd: str = "") -> None:
-    srv = ThreadingHTTPServer((host, port), make_handler(store, sync_cmd=sync_cmd))
-    print(f"Task-Tree Human Live UI serving {store.tree_path} at http://{host}:{port}/", flush=True)
+def run_server(
+    store: TreeStore,
+    host: str = "127.0.0.1",
+    port: int = 8787,
+    *,
+    sync_cmd: str = "",
+    docs_dir: Path | str | None = None,
+    default_target_node: str = "",
+    default_target_conv: str = "",
+) -> None:
+    srv = ThreadingHTTPServer(
+        (host, port),
+        make_handler(
+            store,
+            sync_cmd=sync_cmd,
+            docs_dir=docs_dir,
+            default_target_node=default_target_node,
+            default_target_conv=default_target_conv,
+        ),
+    )
+    msg = f"Task-Tree Human Live UI serving {store.tree_path} at http://{host}:{port}/"
+    if docs_dir and str(docs_dir).strip():
+        msg += f" (docs: http://{host}:{port}/docs/ -> {Path(docs_dir).resolve()})"
+    print(msg, flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

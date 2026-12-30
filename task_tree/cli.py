@@ -155,10 +155,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("export-html", help="Export zero-server single-file HTML snapshot")
     p.add_argument("-o", "--out", required=True)
 
-    p = sub.add_parser("serve", help="Run live Human Web UI server (auto-refresh + Human Inbox)")
+    p = sub.add_parser("serve", help="Run live Human Web UI server (auto-refresh + Human Inbox + optional docs annotator)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8787)
     p.add_argument("--sync-cmd", default="", help="Optional extension sync command executed when tree.json changes")
+    p.add_argument("--docs-dir", default="", help="Optional local docs directory mounted at /docs/ with non-destructive annotation overlay")
+    p.add_argument("--default-target-node", default="", help="Default Task-Tree node ID attached to new document annotations")
+    p.add_argument("--default-target-conv", default="", help="Default conversation ID attached to new document annotations")
 
     p = sub.add_parser("beads-import", help="Import from steveyegge/beads .beads/issues.jsonl")
     p.add_argument("jsonl")
@@ -345,7 +348,15 @@ def main(argv: list[str] | None = None) -> int:
         out = export_static_html(store, args.out)
         print(f"Exported standalone HTML snapshot -> {out}")
     elif args.cmd == "serve":
-        run_server(store, host=args.host, port=args.port, sync_cmd=args.sync_cmd)
+        run_server(
+            store,
+            host=args.host,
+            port=args.port,
+            sync_cmd=args.sync_cmd,
+            docs_dir=args.docs_dir,
+            default_target_node=args.default_target_node,
+            default_target_conv=args.default_target_conv,
+        )
     elif args.cmd == "beads-import":
         print(f"Imported {import_beads_jsonl(store, args.jsonl)} issues from {args.jsonl}")
     elif args.cmd == "beads-export":
