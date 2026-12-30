@@ -20,15 +20,22 @@ from typing import Any
 from .annotations import (
     AnnotationStore,
     compute_doc_version,
-    normalize_page_path,
-    resolve_doc_path,
 )
 from .engine import TaskTreeEngine
+from .portal import (
+    inject_portal_assets,
+    load_portal_config,
+    parse_extra_docs_dirs,
+    render_hub_page,
+    render_markdown_to_html,
+    resolve_doc_target,
+)
 from .store import TreeStore
 
 UI_DIR = Path(__file__).resolve().parent.parent / "ui"
 _UI_ASSET_FILES = ("index.html", "app.css", "app.js")
 _ANN_ACTION_RE = re.compile(r"^/api/annotations/([^/]+)/(claim|apply|resolve)$")
+_PORTAL_TAB_RE = re.compile(r"^/portal/([^/]+)/?$")
 _BODY_CLOSE_RE = re.compile(r"</body\s*>", re.IGNORECASE)
 _HTML_CLOSE_RE = re.compile(r"</html\s*>", re.IGNORECASE)
 
@@ -145,6 +152,8 @@ def export_static_html(store: TreeStore, output_path: Path | str) -> Path:
     css = (UI_DIR / "app.css").read_text(encoding="utf-8")
     js = (UI_DIR / "app.js").read_text(encoding="utf-8")
     data_blob = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    html = html.replace('<link rel="stylesheet" href="/_tt/portal_nav.css">\n', "")
+    html = html.replace('<script src="/_tt/portal_nav.js" defer></script>\n', "")
     html = html.replace('<link rel="stylesheet" href="app.css">', f"<style>\n{css}\n</style>")
     html = html.replace(
         '<script src="app.js"></script>',
@@ -162,6 +171,8 @@ def make_handler(
     sync_cmd: str = "",
     sync_interval_sec: float = 15.0,
     docs_dir: Path | str | None = None,
+    extra_docs_dirs: dict[str, Path | str] | list[str] | None = None,
+    portal_config: Path | str | None = None,
     default_target_node: str = "",
     default_target_conv: str = "",
 ) -> type[BaseHTTPRequestHandler]:
@@ -169,6 +180,8 @@ def make_handler(
     last_sync_at: list[float] = [0.0]
     sync_lock = threading.Lock()
     docs_root = Path(docs_dir).resolve() if docs_dir and str(docs_dir).strip() else None
+    extra_mounts = parse_extra_docs_dirs(extra_docs_dirs)
+    portal_cfg_path = Path(portal_config).resolve() if portal_config and str(portal_config).strip() else None
     ann_store = AnnotationStore(store)
 
     def _maybe_sync() -> None:
@@ -220,15 +233,25 @@ def make_handler(
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _inject_doc_html(self, html_txt: str, page_path: str) -> bytes:
+            out_txt = inject_portal_assets(html_txt) if portal_cfg_path is not None else html_txt
+            return inject_annotator_overlay(
+                out_txt,
+                page_path=page_path,
+                default_target_node=default_target_node,
+                default_target_conv=default_target_conv,
+            )
+
         def _serve_docs(self, parsed: urllib.parse.ParseResult) -> None:
-            if docs_root is None:
+            if docs_root is None and not extra_mounts:
                 return self.send_error(HTTPStatus.NOT_FOUND)
             if parsed.path == "/docs":
                 return self._send_redirect("/docs/")
             raw_rel = urllib.parse.unquote(parsed.path[len("/docs/"):])
             try:
-                norm_rel = normalize_page_path(raw_rel)
-                target = resolve_doc_path(docs_root, raw_rel)
+                target, norm_rel = resolve_doc_target(docs_root, extra_mounts, raw_rel)
+            except KeyError:
+                return self.send_error(HTTPStatus.NOT_FOUND)
             except (PermissionError, ValueError) as exc:
                 return self._send_json({"ok": False, "error": str(exc)}, status=403)
             if target.is_dir():
@@ -238,26 +261,38 @@ def make_handler(
                 if index_file.is_file():
                     page_rel = f"{norm_rel}/index.html" if norm_rel else "index.html"
                     html_txt = index_file.read_text(encoding="utf-8", errors="replace")
-                    body = inject_annotator_overlay(
-                        html_txt,
-                        page_path=page_rel,
-                        default_target_node=default_target_node,
-                        default_target_conv=default_target_conv,
-                    )
-                    return self._send_bytes(body, "text/html; charset=utf-8")
-                return self._send_bytes(_render_docs_dir_index(target, norm_rel), "text/html; charset=utf-8")
+                    return self._send_bytes(self._inject_doc_html(html_txt, page_rel), "text/html; charset=utf-8")
+                dir_html = _render_docs_dir_index(target, norm_rel).decode("utf-8")
+                if portal_cfg_path is not None:
+                    dir_html = inject_portal_assets(dir_html)
+                return self._send_bytes(dir_html.encode("utf-8"), "text/html; charset=utf-8")
             if not target.is_file():
                 return self.send_error(HTTPStatus.NOT_FOUND)
-            if target.suffix.lower() in (".html", ".htm"):
+            suffix = target.suffix.lower()
+            if suffix in (".html", ".htm"):
                 html_txt = target.read_text(encoding="utf-8", errors="replace")
-                body = inject_annotator_overlay(
-                    html_txt,
-                    page_path=norm_rel,
-                    default_target_node=default_target_node,
-                    default_target_conv=default_target_conv,
-                )
-                return self._send_bytes(body, "text/html; charset=utf-8")
+                return self._send_bytes(self._inject_doc_html(html_txt, norm_rel), "text/html; charset=utf-8")
+            if suffix == ".md":
+                qs = urllib.parse.parse_qs(parsed.query)
+                if (qs.get("raw") or [""])[0] == "1":
+                    return self._send_file(target, "text/markdown; charset=utf-8")
+                md_txt = target.read_text(encoding="utf-8", errors="replace")
+                html_txt = render_markdown_to_html(md_txt, page_path=norm_rel, raw_url="?raw=1")
+                return self._send_bytes(self._inject_doc_html(html_txt, norm_rel), "text/html; charset=utf-8")
             return self._send_file(target, _guess_mime(target))
+
+        def _serve_portal_tab(self, tab_id: str) -> None:
+            portal_cfg = load_portal_config(portal_cfg_path, store=store)
+            if not portal_cfg.get("enabled"):
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            tab_cfg = next(
+                (t for t in portal_cfg.get("tabs", []) if isinstance(t, dict) and str(t.get("id") or "") == tab_id),
+                None,
+            )
+            if tab_cfg is None or str(tab_cfg.get("kind") or "") != "hub":
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            html_txt = render_hub_page(tab_cfg, portal_cfg)
+            return self._send_bytes(html_txt.encode("utf-8"), "text/html; charset=utf-8")
 
         def _read_json(self) -> dict[str, Any]:
             n = int(self.headers.get("Content-Length", "0") or 0)
@@ -275,6 +310,15 @@ def make_handler(
                 return self._send_file(UI_DIR / "doc_annotator.css", "text/css; charset=utf-8")
             if parsed.path == "/_tt/doc_annotator.js":
                 return self._send_file(UI_DIR / "doc_annotator.js", "application/javascript; charset=utf-8")
+            if parsed.path == "/_tt/portal_nav.css":
+                return self._send_file(UI_DIR / "portal_nav.css", "text/css; charset=utf-8")
+            if parsed.path == "/_tt/portal_nav.js":
+                return self._send_file(UI_DIR / "portal_nav.js", "application/javascript; charset=utf-8")
+            if parsed.path == "/api/portal":
+                return self._send_json(load_portal_config(portal_cfg_path, store=store))
+            pm = _PORTAL_TAB_RE.match(parsed.path)
+            if pm:
+                return self._serve_portal_tab(urllib.parse.unquote(pm.group(1)))
             if parsed.path == "/docs" or parsed.path.startswith("/docs/"):
                 return self._serve_docs(parsed)
             if parsed.path == "/api/annotations":
@@ -301,13 +345,13 @@ def make_handler(
                 if not str(rel_path).strip():
                     return self._send_json({"ok": False, "error": "Missing query parameter: path"}, status=400)
                 try:
-                    ver = compute_doc_version(docs_root, rel_path, store)
+                    ver = compute_doc_version(docs_root, rel_path, store, extra_docs_dirs=extra_mounts)
                     return self._send_json({"ok": True, **ver})
                 except PermissionError as exc:
                     return self._send_json({"ok": False, "error": str(exc)}, status=403)
                 except ValueError as exc:
                     return self._send_json({"ok": False, "error": str(exc)}, status=400)
-            if parsed.path == "/api/tree":
+            if parsed.path in ("/api/tree", "/api/state"):
                 try:
                     _maybe_sync()
                     return self._send_json(build_ui_payload(store))
@@ -346,6 +390,7 @@ def make_handler(
                             applied_by=str(body.get("applied_by") or ""),
                             file_sha=str(body.get("file_sha") or ""),
                             docs_dir=docs_root,
+                            extra_docs_dirs=extra_mounts,
                         )
                     else:
                         ann = ann_store.resolve(aid)
@@ -393,6 +438,8 @@ def run_server(
     *,
     sync_cmd: str = "",
     docs_dir: Path | str | None = None,
+    extra_docs_dirs: dict[str, Path | str] | list[str] | None = None,
+    portal_config: Path | str | None = None,
     default_target_node: str = "",
     default_target_conv: str = "",
 ) -> None:
@@ -402,6 +449,8 @@ def run_server(
             store,
             sync_cmd=sync_cmd,
             docs_dir=docs_dir,
+            extra_docs_dirs=extra_docs_dirs,
+            portal_config=portal_config,
             default_target_node=default_target_node,
             default_target_conv=default_target_conv,
         ),
@@ -409,6 +458,8 @@ def run_server(
     msg = f"Task-Tree Human Live UI serving {store.tree_path} at http://{host}:{port}/"
     if docs_dir and str(docs_dir).strip():
         msg += f" (docs: http://{host}:{port}/docs/ -> {Path(docs_dir).resolve()})"
+    if portal_config and str(portal_config).strip():
+        msg += f" (portal: {Path(portal_config).resolve()})"
     print(msg, flush=True)
     try:
         srv.serve_forever()

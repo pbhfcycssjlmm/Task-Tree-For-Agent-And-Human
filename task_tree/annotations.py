@@ -298,6 +298,7 @@ class AnnotationStore:
         applied_by: str = "",
         file_sha: str = "",
         docs_dir: Path | str | None = None,
+        extra_docs_dirs: dict[str, Path] | None = None,
     ) -> dict[str, Any]:
         aid = str(annotation_id or "").strip()
         with self.lock():
@@ -308,12 +309,12 @@ class AnnotationStore:
             if ann.status == "resolved":
                 raise ValueError(f"Cannot apply already resolved annotation {aid}")
             resolved_sha = str(file_sha or "").strip()
-            if not resolved_sha and docs_dir is not None and ann.page_path:
+            if not resolved_sha and ann.page_path and (docs_dir is not None or extra_docs_dirs):
                 try:
-                    target = resolve_doc_path(docs_dir, ann.page_path)
-                    if target.is_file():
+                    target = _resolve_with_mounts(docs_dir, extra_docs_dirs, ann.page_path)
+                    if target is not None and target.is_file():
                         resolved_sha = compute_file_sha256(target)
-                except PermissionError:
+                except (PermissionError, KeyError):
                     resolved_sha = ""
             now = utc_now()
             ann.status = "applied"
@@ -402,6 +403,7 @@ def apply_annotation(
     applied_by: str = "",
     file_sha: str = "",
     docs_dir: Path | str | None = None,
+    extra_docs_dirs: dict[str, Path] | None = None,
 ) -> dict[str, Any]:
     return AnnotationStore(root).apply(
         annotation_id,
@@ -409,6 +411,7 @@ def apply_annotation(
         applied_by=applied_by,
         file_sha=file_sha,
         docs_dir=docs_dir,
+        extra_docs_dirs=extra_docs_dirs,
     )
 
 
@@ -416,19 +419,39 @@ def resolve_annotation(root: Path | str | TreeStore, annotation_id: str) -> dict
     return AnnotationStore(root).resolve(annotation_id)
 
 
+def _resolve_with_mounts(
+    docs_dir: Path | str | None,
+    extra_docs_dirs: dict[str, Path] | None,
+    rel_path: str,
+) -> Path | None:
+    norm = normalize_page_path(rel_path)
+    if not norm:
+        return None
+    if norm == "_mount" or norm.startswith("_mount/"):
+        parts = norm.split("/")
+        if len(parts) < 2 or not extra_docs_dirs or parts[1] not in extra_docs_dirs:
+            return None
+        return resolve_doc_path(extra_docs_dirs[parts[1]], "/".join(parts[2:]))
+    if docs_dir is None:
+        return None
+    return resolve_doc_path(docs_dir, norm)
+
+
 def compute_doc_version(
     docs_dir: Path | str | None,
     rel_path: str,
     root: Path | str | TreeStore,
+    *,
+    extra_docs_dirs: dict[str, Path] | None = None,
 ) -> dict[str, Any]:
     """Compute disk fingerprint + annotation state summary for a served document."""
     norm = normalize_page_path(rel_path)
     exists = False
     mtime: float | None = None
     sha256 = ""
-    if docs_dir is not None and norm:
-        target = resolve_doc_path(docs_dir, norm)
-        if target.is_file():
+    if norm and (docs_dir is not None or extra_docs_dirs):
+        target = _resolve_with_mounts(docs_dir, extra_docs_dirs, norm)
+        if target is not None and target.is_file():
             exists = True
             mtime = target.stat().st_mtime
             sha256 = compute_file_sha256(target)
