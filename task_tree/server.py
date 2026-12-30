@@ -12,11 +12,19 @@ import subprocess
 import threading
 import time
 import urllib.parse
+from dataclasses import asdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from .agents import (
+    AgentEventStore,
+    AgentStore,
+    discover_antigravity_conversations,
+    resolve_doc_route,
+    resolve_node_route,
+)
 from .annotations import (
     AnnotationStore,
     compute_doc_version,
@@ -35,6 +43,9 @@ from .store import TreeStore
 UI_DIR = Path(__file__).resolve().parent.parent / "ui"
 _UI_ASSET_FILES = ("index.html", "app.css", "app.js")
 _ANN_ACTION_RE = re.compile(r"^/api/annotations/([^/]+)/(claim|apply|resolve)$")
+_AGENT_ACTION_RE = re.compile(r"^/api/agents/([^/]+)/(bind|heartbeat|delete)$")
+_AGENT_EVENT_ACTION_RE = re.compile(r"^/api/agent-events/([^/]+)/(claim|done)$")
+_INBOX_CLAIM_RE = re.compile(r"^/api/inbox/([^/]+)/claim$")
 _PORTAL_TAB_RE = re.compile(r"^/portal/([^/]+)/?$")
 _BODY_CLOSE_RE = re.compile(r"</body\s*>", re.IGNORECASE)
 _HTML_CLOSE_RE = re.compile(r"</html\s*>", re.IGNORECASE)
@@ -183,6 +194,8 @@ def make_handler(
     extra_mounts = parse_extra_docs_dirs(extra_docs_dirs)
     portal_cfg_path = Path(portal_config).resolve() if portal_config and str(portal_config).strip() else None
     ann_store = AnnotationStore(store)
+    agent_store = AgentStore(store)
+    event_store = AgentEventStore(store)
 
     def _maybe_sync() -> None:
         cmd = sync_cmd.strip()
@@ -327,18 +340,53 @@ def make_handler(
                 status_f = (qs.get("status") or [None])[0]
                 node_f = (qs.get("target_node_id") or [None])[0]
                 conv_f = (qs.get("target_conversation_id") or [None])[0]
+                agent_f = (qs.get("target_agent_id") or [None])[0]
                 try:
                     items = ann_store.list(
                         page_path=page_path,
                         status=status_f,
                         target_node_id=node_f,
                         target_conversation_id=conv_f,
+                        target_agent_id=agent_f,
                     )
                     return self._send_json({"ok": True, "annotations": items})
                 except PermissionError as exc:
                     return self._send_json({"ok": False, "error": str(exc)}, status=403)
                 except ValueError as exc:
                     return self._send_json({"ok": False, "error": str(exc)}, status=400)
+            if parsed.path == "/api/agents":
+                qs = urllib.parse.parse_qs(parsed.query)
+                managed_only = (qs.get("managed_only") or [""])[0].lower() in ("1", "true", "yes")
+                agents = agent_store.list(managed_only=managed_only)
+                return self._send_json({"ok": True, "agents": agents, "counts": agent_store.summary()})
+            if parsed.path == "/api/agents/route":
+                qs = urllib.parse.parse_qs(parsed.query)
+                page_path = str((qs.get("page_path") or qs.get("path") or [""])[0] or "").strip()
+                node_id = str((qs.get("node_id") or [""])[0] or "").strip()
+                doc_route = resolve_doc_route(store, page_path) if page_path else None
+                node_route = None
+                if node_id:
+                    nodes_map = store.load().nodes if store.exists() else {}
+                    node_route = resolve_node_route(store, node_id, nodes_map)
+                if doc_route is not None and (doc_route.get("agent_id") or node_route is None):
+                    primary = doc_route
+                elif node_route is not None:
+                    primary = node_route
+                else:
+                    primary = resolve_doc_route(store, "")
+                return self._send_json(
+                    {"ok": True, "route": primary, "doc_route": doc_route, "node_route": node_route}
+                )
+            if parsed.path == "/api/agent-events":
+                qs = urllib.parse.parse_qs(parsed.query)
+                events = event_store.list(
+                    to_agent=(qs.get("to_agent") or [None])[0],
+                    from_agent=(qs.get("from_agent") or [None])[0],
+                    status=(qs.get("status") or [None])[0],
+                    node_id=(qs.get("node_id") or [None])[0],
+                    kind=(qs.get("kind") or [None])[0],
+                )
+                return self._send_json({"ok": True, "events": events})
             if parsed.path == "/api/docs/version":
                 qs = urllib.parse.parse_qs(parsed.query)
                 rel_path = (qs.get("path") or [""])[0]
@@ -365,8 +413,28 @@ def make_handler(
             try:
                 body = self._read_json()
                 if parsed.path == "/api/annotations":
+                    req_page = str(body.get("page_path", ""))
+                    req_agent_id = str(body.get("target_agent_id") or "").strip()
+                    req_agent_name = str(body.get("target_agent_name") or "").strip()
+                    req_conv = str(body.get("target_conversation_id") or "").strip()
+                    if req_agent_id:
+                        ag = agent_store.get(req_agent_id)
+                        if ag:
+                            if not req_agent_name:
+                                req_agent_name = str(ag.get("display_name") or req_agent_id)
+                            if not req_conv:
+                                req_conv = str(ag.get("conversation_id") or "")
+                    else:
+                        route = resolve_doc_route(store, req_page)
+                        if route.get("agent_id"):
+                            req_agent_id = str(route["agent_id"])
+                            req_agent_name = str(route.get("display_name") or req_agent_id)
+                            if not req_conv:
+                                req_conv = str(route.get("conversation_id") or "")
+                    if not req_conv:
+                        req_conv = default_target_conv
                     ann = ann_store.create(
-                        page_path=str(body.get("page_path", "")),
+                        page_path=req_page,
                         comment=str(body.get("comment", "")),
                         selected_text=str(body.get("selected_text", "")),
                         context_before=str(body.get("context_before", "")),
@@ -374,7 +442,9 @@ def make_handler(
                         heading_anchor=str(body.get("heading_anchor", "")),
                         author=str(body.get("author") or "human"),
                         target_node_id=str(body.get("target_node_id") or default_target_node),
-                        target_conversation_id=str(body.get("target_conversation_id") or default_target_conv),
+                        target_conversation_id=req_conv,
+                        target_agent_id=req_agent_id,
+                        target_agent_name=req_agent_name,
                     )
                     return self._send_json({"ok": True, "annotation": ann})
                 m = _ANN_ACTION_RE.match(parsed.path)
@@ -395,14 +465,105 @@ def make_handler(
                     else:
                         ann = ann_store.resolve(aid)
                     return self._send_json({"ok": True, "annotation": ann})
+                if parsed.path == "/api/agents":
+                    ag = agent_store.upsert(
+                        str(body.get("agent_id", "")),
+                        display_name=str(body.get("display_name") or ""),
+                        kind=str(body.get("kind") or "standalone"),
+                        runtime=str(body.get("runtime") or "other"),
+                        conversation_id=str(body.get("conversation_id") or ""),
+                        parent_conversation_id=str(body.get("parent_conversation_id") or ""),
+                        project_id=str(body.get("project_id") or ""),
+                        role=str(body.get("role") or ""),
+                        model=str(body.get("model") or ""),
+                        owned_nodes=body.get("owned_nodes"),
+                        owned_doc_prefixes=body.get("owned_doc_prefixes"),
+                        is_default_coordinator=bool(body.get("is_default_coordinator", False)),
+                        capabilities=body.get("capabilities"),
+                        managed=bool(body.get("managed", True)),
+                        status=str(body.get("status") or ""),
+                        run_state=str(body.get("run_state") or ""),
+                        watcher_pid=body.get("watcher_pid"),
+                    )
+                    return self._send_json({"ok": True, "agent": ag})
+                if parsed.path == "/api/agents/discover":
+                    res = discover_antigravity_conversations(
+                        store,
+                        project_id=body.get("project_id"),
+                        all_projects=bool(body.get("all_projects", False)),
+                    )
+                    return self._send_json(res)
+                am = _AGENT_ACTION_RE.match(parsed.path)
+                if am:
+                    ag_id = urllib.parse.unquote(am.group(1))
+                    action = am.group(2)
+                    if action == "bind":
+                        bind_keys = (
+                            "owned_nodes", "owned_doc_prefixes", "managed", "is_default_coordinator",
+                            "display_name", "role", "model", "status", "kind", "runtime",
+                            "conversation_id", "capabilities",
+                        )
+                        kwargs = {k: body[k] for k in bind_keys if k in body}
+                        ag = agent_store.bind(ag_id, **kwargs)
+                        return self._send_json({"ok": True, "agent": ag})
+                    if action == "heartbeat":
+                        ag = agent_store.heartbeat(
+                            ag_id,
+                            watcher_pid=body.get("watcher_pid"),
+                            status=body.get("status"),
+                            run_state=body.get("run_state"),
+                        )
+                        return self._send_json({"ok": True, "agent": ag})
+                    deleted = agent_store.delete(ag_id)
+                    return self._send_json({"ok": True, "deleted": deleted})
+                if parsed.path == "/api/agent-events":
+                    ev = event_store.dispatch(
+                        to_agent=str(body.get("to_agent", "")),
+                        message=str(body.get("message", "")),
+                        from_agent=str(body.get("from_agent") or ""),
+                        to_conversation_id=str(body.get("to_conversation_id") or ""),
+                        node_id=str(body.get("node_id") or ""),
+                        kind=str(body.get("kind") or "request"),
+                        payload=body.get("payload") if isinstance(body.get("payload"), dict) else {},
+                    )
+                    return self._send_json({"ok": True, "event": ev})
+                em = _AGENT_EVENT_ACTION_RE.match(parsed.path)
+                if em:
+                    eid = urllib.parse.unquote(em.group(1))
+                    action = em.group(2)
+                    if action == "claim":
+                        ev = event_store.claim(eid, claimed_by=str(body.get("claimed_by") or ""))
+                    else:
+                        ev = event_store.done(
+                            eid,
+                            status=str(body.get("status") or "done"),
+                            result=str(body.get("result") or ""),
+                        )
+                    return self._send_json({"ok": True, "event": ev})
                 if parsed.path == "/api/inbox":
                     note = eng.add_human_note(
                         str(body.get("node_id", "")),
                         str(body.get("text", "")),
                         author=str(body.get("author") or "human"),
                         action=str(body.get("action") or "comment"),
+                        target_agent_id=str(body.get("target_agent_id") or ""),
+                        target_agent_name=str(body.get("target_agent_name") or ""),
                     )
-                    return self._send_json({"ok": True, "note_id": note.note_id})
+                    return self._send_json(
+                        {
+                            "ok": True,
+                            "note_id": note.note_id,
+                            "target_agent_id": note.target_agent_id,
+                            "target_agent_name": note.target_agent_name,
+                        }
+                    )
+                im = _INBOX_CLAIM_RE.match(parsed.path)
+                if im:
+                    nid = urllib.parse.unquote(im.group(1))
+                    note = eng.claim_inbox_note_for_agent(
+                        nid, str(body.get("agent_id") or body.get("claimed_by") or "")
+                    )
+                    return self._send_json({"ok": True, "note": asdict(note)})
                 if parsed.path == "/api/inbox/ack":
                     note = eng.ack_human_note(str(body["note_id"]))
                     return self._send_json({"ok": True, "note_id": note.note_id})

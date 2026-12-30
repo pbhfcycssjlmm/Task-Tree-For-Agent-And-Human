@@ -4,15 +4,104 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
+from .agent_listener import listen_for_agent
+from .agents import (
+    AgentEventStore,
+    AgentStore,
+    discover_antigravity_conversations,
+    fetch_antigravity_conversation,
+    resolve_doc_route,
+    resolve_node_route,
+)
 from .beads_adapter import export_beads_jsonl, import_beads_jsonl
 from .engine import TaskTreeEngine
 from .hooks_adapter import run_hook_cli
 from .mcp_server import serve_stdio
 from .server import export_static_html, run_server
 from .store import TreeStore
+
+
+def _add_agent_subparser(sub: argparse._SubParsersAction) -> None:
+    ap_agent = sub.add_parser("agent", help="Manage registered agents, routing, event bus & listeners")
+    asub = ap_agent.add_subparsers(dest="agent_cmd", required=True)
+
+    p = asub.add_parser("register", help="Register or upsert an agent in agents.json")
+    p.add_argument("--self", dest="register_self", action="store_true", help="Auto-fill from ANTIGRAVITY_* env vars")
+    p.add_argument("--id", dest="agent_id", default="")
+    p.add_argument("--name", default="")
+    p.add_argument("--kind", default="standalone", choices=["coordinator", "standalone", "swarm_worker", "external"])
+    p.add_argument("--runtime", default="", choices=["", "antigravity", "cli", "other"])
+    p.add_argument("--conv-id", default="")
+    p.add_argument("--parent-conv-id", default="")
+    p.add_argument("--project-id", default="")
+    p.add_argument("--role", default="")
+    p.add_argument("--model", default="")
+    p.add_argument("--own-node", action="append", default=[])
+    p.add_argument("--own-doc", action="append", default=[])
+    p.add_argument("--capability", action="append", default=[])
+    p.add_argument("--default-coordinator", action="store_true")
+    p.add_argument("--json", action="store_true", dest="as_json")
+
+    p = asub.add_parser("list", help="List managed and discovered agents")
+    p.add_argument("--managed-only", action="store_true")
+    p.add_argument("--json", action="store_true", dest="as_json")
+
+    p = asub.add_parser("bind", help="Update an existing agent's routing ownership or metadata")
+    p.add_argument("agent_id")
+    p.add_argument("--name", default=None)
+    p.add_argument("--role", default=None)
+    p.add_argument("--model", default=None)
+    p.add_argument("--kind", default=None, choices=["coordinator", "standalone", "swarm_worker", "external"])
+    p.add_argument("--runtime", default=None, choices=["antigravity", "cli", "other"])
+    p.add_argument("--conv-id", default=None)
+    p.add_argument("--status", default=None, choices=["online", "idle", "offline", "discovered"])
+    p.add_argument("--own-node", action="append", default=None)
+    p.add_argument("--clear-nodes", action="store_true")
+    p.add_argument("--own-doc", action="append", default=None)
+    p.add_argument("--clear-docs", action="store_true")
+    mg = p.add_mutually_exclusive_group()
+    mg.add_argument("--managed", dest="managed", action="store_true", default=None)
+    mg.add_argument("--unmanaged", dest="managed", action="store_false")
+    dc = p.add_mutually_exclusive_group()
+    dc.add_argument("--default-coordinator", dest="default_coordinator", action="store_true", default=None)
+    dc.add_argument("--no-default-coordinator", dest="default_coordinator", action="store_false")
+    p.add_argument("--json", action="store_true", dest="as_json")
+
+    p = asub.add_parser("route", help="Preview resolved target agent for a page_path or node_id")
+    p.add_argument("--page-path", default="")
+    p.add_argument("--node-id", default="")
+    p.add_argument("--json", action="store_true", dest="as_json")
+
+    p = asub.add_parser("dispatch", help="Dispatch a cross-agent collaboration event")
+    p.add_argument("--to", dest="to_agent", required=True)
+    p.add_argument("--from", dest="from_agent", default="")
+    p.add_argument("--node", dest="node_id", default="")
+    p.add_argument("--kind", default="request", choices=["handoff", "request", "notify", "feedback"])
+    p.add_argument("--message", required=True)
+    p.add_argument("--payload-json", default="")
+    p.add_argument("--json", action="store_true", dest="as_json")
+
+    p = asub.add_parser("ack-event", help="Mark a cross-agent event done or failed with result")
+    p.add_argument("event_id")
+    p.add_argument("--status", default="done", choices=["done", "failed"])
+    p.add_argument("--result", default="")
+    p.add_argument("--json", action="store_true", dest="as_json")
+
+    p = asub.add_parser("listen", help="Run 0-token unified listener for a managed agent")
+    p.add_argument("--id", dest="agent_id", required=True)
+    p.add_argument("--api-base", default="")
+    p.add_argument("--interval", type=float, default=1.5)
+    p.add_argument("--max-seconds", type=float, default=7200.0)
+    p.add_argument("--no-inbox", action="store_true")
+
+    p = asub.add_parser("discover-antigravity", help="Auto-discover local Antigravity conversations")
+    p.add_argument("--project-id", default=None)
+    p.add_argument("--all-projects", action="store_true")
+    p.add_argument("--json", action="store_true", dest="as_json")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -127,8 +216,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--node", default="")
     p.add_argument("--text", default="")
     p.add_argument("--action", default="comment")
+    p.add_argument("--target-agent", default="", help="Optional explicit target agent_id override")
     p.add_argument("--ack", default="")
     p.add_argument("--unread", action="store_true", help="When listing, show only unread notes")
+
+    _add_agent_subparser(sub)
 
     p = sub.add_parser("doctor", help="Audit Task-Tree structural & OS/lease liveness health")
     p.add_argument("--fix", action="store_true", help="Auto-repair safe issues (prune terminal stack frames, empty acked notes & reap dead PIDs)")
@@ -299,8 +391,11 @@ def main(argv: list[str] | None = None) -> int:
             eng.ack_human_note(args.ack)
             print(f"Acked {args.ack}")
         elif args.text.strip():
-            note = eng.add_human_note(args.node, args.text, action=args.action)
-            print(f"Added Human Inbox note {note.note_id}")
+            note = eng.add_human_note(
+                args.node, args.text, action=args.action, target_agent_id=args.target_agent
+            )
+            routed = f" -> {note.target_agent_id}" if note.target_agent_id else ""
+            print(f"Added Human Inbox note {note.note_id}{routed}")
         else:
             notes = eng.list_human_notes(unread_only=args.unread)
             if not notes:
@@ -308,7 +403,10 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 for n in notes:
                     st = "acked" if n.acked else "UNREAD"
-                    print(f"- [{n.note_id}] ({st}, {n.action}) on {n.node_id or 'ROOT'}: {n.text}")
+                    tgt = f" -> {n.target_agent_id}" if n.target_agent_id else ""
+                    print(f"- [{n.note_id}] ({st}, {n.action}) on {n.node_id or 'ROOT'}{tgt}: {n.text}")
+    elif args.cmd == "agent":
+        return _handle_agent_cmd(args, store, parser)
     elif args.cmd == "doctor":
         repaired = eng.repair_health() if args.fix else None
         rep = eng.audit_health(
@@ -370,6 +468,194 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "mcp":
         serve_stdio(store)
     return 0
+
+
+def _handle_agent_cmd(args: argparse.Namespace, store: TreeStore, parser: argparse.ArgumentParser) -> int:
+    ag_store = AgentStore(store)
+    ev_store = AgentEventStore(store)
+    acmd = args.agent_cmd
+
+    if acmd == "register":
+        conv_id = str(args.conv_id or "").strip()
+        parent_cid = str(args.parent_conv_id or "").strip()
+        proj_id = str(args.project_id or "").strip()
+        disp_name = str(args.name or "").strip()
+        runtime = str(args.runtime or "").strip()
+        run_state = ""
+        if args.register_self:
+            if not conv_id:
+                conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+            if not proj_id:
+                proj_id = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
+            if not runtime:
+                runtime = "antigravity" if conv_id else "cli"
+            if conv_id:
+                info = fetch_antigravity_conversation(conv_id)
+                if info:
+                    disp_name = disp_name or info.get("display_name", "")
+                    parent_cid = parent_cid or info.get("parent_conversation_id", "")
+                    proj_id = proj_id or info.get("project_id", "")
+                    run_state = info.get("run_state", "")
+        if not runtime:
+            runtime = "antigravity" if conv_id else "other"
+        aid = str(args.agent_id or "").strip()
+        if not aid:
+            if args.register_self and conv_id:
+                aid = f"ag-{conv_id[:12]}"
+            elif args.register_self:
+                aid = f"agent-{os.getpid()}"
+            else:
+                parser.error("tt agent register requires --id (or --self)")
+        rec = ag_store.upsert(
+            aid,
+            display_name=disp_name,
+            kind=args.kind,
+            runtime=runtime,
+            conversation_id=conv_id,
+            parent_conversation_id=parent_cid,
+            project_id=proj_id,
+            role=args.role,
+            model=args.model,
+            owned_nodes=args.own_node if args.own_node else None,
+            owned_doc_prefixes=args.own_doc if args.own_doc else None,
+            is_default_coordinator=args.default_coordinator,
+            capabilities=args.capability if args.capability else None,
+            managed=True,
+            run_state=run_state,
+        )
+        if args.as_json:
+            print(json.dumps(rec, indent=2, ensure_ascii=False))
+        else:
+            print(f"Registered agent {rec['agent_id']} ({rec['display_name']}) kind={rec['kind']} runtime={rec['runtime']}")
+        return 0
+
+    if acmd == "list":
+        agents = ag_store.list(managed_only=args.managed_only)
+        if args.as_json:
+            print(json.dumps({"agents": agents, "counts": ag_store.summary()}, indent=2, ensure_ascii=False))
+        elif not agents:
+            print("No agents registered.")
+        else:
+            for a in agents:
+                flags = []
+                if a.get("is_default_coordinator"):
+                    flags.append("default")
+                flags.append("managed" if a.get("managed") else "discovered")
+                if a.get("watcher_alive"):
+                    flags.append(f"watcher:alive(pid={a.get('watcher_pid')})")
+                print(
+                    f"- {a['agent_id']} ({a['display_name']}) [{','.join(flags)}] "
+                    f"nodes={a.get('owned_nodes') or []} docs={a.get('owned_doc_prefixes') or []}"
+                )
+        return 0
+
+    if acmd == "bind":
+        kwargs: dict[str, object] = {}
+        if args.name is not None:
+            kwargs["display_name"] = args.name
+        if args.role is not None:
+            kwargs["role"] = args.role
+        if args.model is not None:
+            kwargs["model"] = args.model
+        if args.kind is not None:
+            kwargs["kind"] = args.kind
+        if args.runtime is not None:
+            kwargs["runtime"] = args.runtime
+        if args.conv_id is not None:
+            kwargs["conversation_id"] = args.conv_id
+        if args.status is not None:
+            kwargs["status"] = args.status
+        if args.clear_nodes:
+            kwargs["owned_nodes"] = []
+        elif args.own_node is not None:
+            kwargs["owned_nodes"] = args.own_node
+        if args.clear_docs:
+            kwargs["owned_doc_prefixes"] = []
+        elif args.own_doc is not None:
+            kwargs["owned_doc_prefixes"] = args.own_doc
+        if args.managed is not None:
+            kwargs["managed"] = args.managed
+        if args.default_coordinator is not None:
+            kwargs["is_default_coordinator"] = args.default_coordinator
+        rec = ag_store.bind(args.agent_id, **kwargs)
+        if args.as_json:
+            print(json.dumps(rec, indent=2, ensure_ascii=False))
+        else:
+            print(f"Bound agent {rec['agent_id']} nodes={rec['owned_nodes']} docs={rec['owned_doc_prefixes']}")
+        return 0
+
+    if acmd == "route":
+        doc_route = resolve_doc_route(store, args.page_path) if args.page_path else None
+        node_route = None
+        if args.node_id:
+            nodes_map = store.load().nodes if store.exists() else {}
+            node_route = resolve_node_route(store, args.node_id, nodes_map)
+        primary = doc_route if (doc_route is not None and (doc_route.get("agent_id") or node_route is None)) else (
+            node_route if node_route is not None else resolve_doc_route(store, "")
+        )
+        out = {"route": primary, "doc_route": doc_route, "node_route": node_route}
+        if args.as_json:
+            print(json.dumps(out, indent=2, ensure_ascii=False))
+        else:
+            print(f"Route -> {primary['agent_id'] or '(none)'} ({primary['display_name'] or '-'}) matched_by={primary['matched_by']}")
+        return 0
+
+    if acmd == "dispatch":
+        payload = json.loads(args.payload_json) if args.payload_json.strip() else {}
+        ev = ev_store.dispatch(
+            to_agent=args.to_agent,
+            message=args.message,
+            from_agent=args.from_agent,
+            node_id=args.node_id,
+            kind=args.kind,
+            payload=payload,
+        )
+        if args.as_json:
+            print(json.dumps(ev, indent=2, ensure_ascii=False))
+        else:
+            print(f"Dispatched {ev['event_id']} -> {ev['to_agent']} ({ev['kind']})")
+        return 0
+
+    if acmd == "ack-event":
+        ev = ev_store.done(args.event_id, status=args.status, result=args.result)
+        if args.as_json:
+            print(json.dumps(ev, indent=2, ensure_ascii=False))
+        else:
+            print(f"Acked {ev['event_id']} -> {ev['status']}")
+        return 0
+
+    if acmd == "listen":
+        res = listen_for_agent(
+            root=store,
+            agent_id=args.agent_id,
+            api_base=args.api_base,
+            interval=args.interval,
+            max_seconds=args.max_seconds,
+            include_inbox=not args.no_inbox,
+        )
+        if res["triggered"]:
+            print("--- AGENT_EVENTS_CLAIMED ---", flush=True)
+            print(json.dumps(res["payload"], indent=2, ensure_ascii=False), flush=True)
+        else:
+            print("AGENT_LISTEN_TIMEOUT", flush=True)
+        return 0
+
+    if acmd == "discover-antigravity":
+        res = discover_antigravity_conversations(
+            store,
+            project_id=args.project_id,
+            all_projects=args.all_projects,
+        )
+        if args.as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif res.get("skipped"):
+            print(f"Skipped Antigravity discovery: {res.get('reason')}")
+        else:
+            print(f"Discovered {res['discovered_count']} conversations (created={len(res['created'])}, updated={len(res['updated'])})")
+        return 0
+
+    parser.error(f"Unknown agent command: {acmd}")
+    return 2
 
 
 if __name__ == "__main__":
