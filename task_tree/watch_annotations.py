@@ -103,6 +103,30 @@ def _run_hook(cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
         return {"returncode": -1, "error": str(exc)}
 
 
+def _matches_filters(
+    item: dict[str, Any],
+    *,
+    page_prefix: str = "",
+    exclude_page_prefix: str = "",
+    target_node: str = "",
+    target_conv: str = "",
+) -> bool:
+    path = str(item.get("page_path") or "").lstrip("/")
+    if page_prefix:
+        pref = page_prefix.lstrip("/")
+        if not path.startswith(pref):
+            return False
+    if exclude_page_prefix:
+        epref = exclude_page_prefix.lstrip("/")
+        if path.startswith(epref):
+            return False
+    if target_node and str(item.get("target_node_id") or "") != target_node:
+        return False
+    if target_conv and str(item.get("target_conversation_id") or "") != target_conv:
+        return False
+    return True
+
+
 def watch_once_or_poll(
     *,
     root: Path | str = ".",
@@ -112,16 +136,31 @@ def watch_once_or_poll(
     max_seconds: float = 1800.0,
     on_pending_cmd: str = "",
     page_path: str = "",
+    page_prefix: str = "",
+    exclude_page_prefix: str = "",
+    target_node: str = "",
+    target_conv: str = "",
 ) -> dict[str, Any]:
-    """Poll until pending annotations appear (claiming all) or `max_seconds` expires."""
+    """Poll until matching pending annotations appear (claiming all) or `max_seconds` expires."""
     step = max(0.05, float(interval))
     deadline = time.monotonic() + max(0.0, float(max_seconds))
 
     while True:
         pending, used_api = _fetch_pending(root, api_base=api_base, page_path=page_path)
-        if pending:
+        matched = [
+            item
+            for item in pending
+            if _matches_filters(
+                item,
+                page_prefix=page_prefix,
+                exclude_page_prefix=exclude_page_prefix,
+                target_node=target_node,
+                target_conv=target_conv,
+            )
+        ]
+        if matched:
             claimed: list[dict[str, Any]] = []
-            for item in pending:
+            for item in matched:
                 aid = str(item.get("annotation_id") or "")
                 if not aid:
                     continue
@@ -155,7 +194,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--claim-by", default="agent", help="Agent identifier recorded as claimed_by")
     ap.add_argument("--max-seconds", type=float, default=1800.0, help="Max wait seconds before timeout (default: 1800)")
     ap.add_argument("--on-pending-cmd", default="", help="Optional shell hook executed after claiming pending items")
-    ap.add_argument("--page-path", default="", help="Optional page_path filter")
+    ap.add_argument("--page-path", default="", help="Optional exact page_path filter")
+    ap.add_argument("--page-prefix", default="", help="Optional page_path prefix filter (e.g. series/)")
+    ap.add_argument("--exclude-page-prefix", default="", help="Optional page_path prefix to ignore")
+    ap.add_argument("--target-node", default="", help="Optional target_node_id filter")
+    ap.add_argument("--target-conv", default="", help="Optional target_conversation_id filter")
     return ap
 
 
@@ -169,6 +212,10 @@ def main(argv: list[str] | None = None) -> int:
         max_seconds=args.max_seconds,
         on_pending_cmd=args.on_pending_cmd,
         page_path=args.page_path,
+        page_prefix=args.page_prefix,
+        exclude_page_prefix=args.exclude_page_prefix,
+        target_node=args.target_node,
+        target_conv=args.target_conv,
     )
     if res["triggered"]:
         print("--- ANNOTATION_PENDING_CLAIMED ---", flush=True)

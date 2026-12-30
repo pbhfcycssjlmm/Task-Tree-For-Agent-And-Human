@@ -340,6 +340,48 @@ class TestAnnotationsAndDocsServer(unittest.TestCase):
         ver = compute_doc_version(self.docs_dir, "series/index.html", self.store)
         self.assertEqual(ver["counts"]["resolved"], 1)
 
+    def test_watch_annotations_prefix_and_target_filters(self) -> None:
+        a_series = create_annotation(
+            self.store,
+            page_path="series/index.html",
+            comment="Series edit",
+            target_node_id="T-107",
+            target_conversation_id="conv-editorial",
+        )
+        a_ref = create_annotation(
+            self.store,
+            page_path="references/deep_dive.md",
+            comment="Ref edit",
+            target_node_id="T-200",
+            target_conversation_id="conv-other",
+        )
+        # Watcher scoped to --page-prefix series/ claims ONLY series/, leaving references/ pending
+        res_series = watch_once_or_poll(
+            root=self.store_root,
+            api_base=self.base,
+            interval=0.05,
+            claim_by="editorial-direct",
+            max_seconds=2.0,
+            page_prefix="series/",
+            target_conv="conv-editorial",
+        )
+        self.assertTrue(res_series["triggered"])
+        claimed_ids = [a["annotation_id"] for a in res_series["payload"]["annotations"]]
+        self.assertEqual(claimed_ids, [a_series["annotation_id"]])
+
+        # Fallback watcher with --exclude-page-prefix series/ claims ONLY references/
+        res_other = watch_once_or_poll(
+            root=self.store_root,
+            api_base=self.base,
+            interval=0.05,
+            claim_by="fallback-bot",
+            max_seconds=2.0,
+            exclude_page_prefix="series/",
+        )
+        self.assertTrue(res_other["triggered"])
+        other_ids = [a["annotation_id"] for a in res_other["payload"]["annotations"]]
+        self.assertEqual(other_ids, [a_ref["annotation_id"]])
+
 
 if __name__ == "__main__":
     unittest.main()
